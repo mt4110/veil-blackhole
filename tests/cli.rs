@@ -196,3 +196,85 @@ fn short_dns_header_is_counted_as_malformed_once() {
         ["queries=0 unsupported=0 malformed=1 truncated=0"]
     );
 }
+
+#[test]
+fn replay_anomaly_and_resolver_allowlist_flags_work_and_fail_closed_on_dns_format() {
+    // Unauthorized resolver flagged; IP redacted when --show-endpoints is off
+    let rogue = run(&[
+        "replay",
+        "--fixture",
+        "tests/fixtures/query-a.hex",
+        "--allowed-resolver",
+        "192.0.2.99",
+    ]);
+    assert!(rogue.status.success());
+    let rogue_out = String::from_utf8(rogue.stdout).unwrap();
+    assert!(rogue_out.contains("UnauthorizedResolver([redacted])"));
+    assert!(rogue_out.contains("queries=1 anomalies=1"));
+
+    // With --show-endpoints, destination IP is explicitly displayed
+    let rogue_ep = run(&[
+        "replay",
+        "--fixture",
+        "tests/fixtures/query-a.hex",
+        "--show-endpoints",
+        "--allowed-resolver",
+        "192.0.2.99",
+    ]);
+    assert!(rogue_ep.status.success());
+    let rogue_ep_out = String::from_utf8(rogue_ep.stdout).unwrap();
+    assert!(rogue_ep_out.contains("UnauthorizedResolver(198.51.100.53)"));
+
+    // Allowlisted resolver (including IPv4-mapped IPv6) passes with anomalies=0
+    let ok = run(&[
+        "replay",
+        "--fixture",
+        "tests/fixtures/query-a.hex",
+        "--allowed-resolver",
+        "::ffff:198.51.100.53",
+    ]);
+    assert!(ok.status.success());
+    let ok_out = String::from_utf8(ok.stdout).unwrap();
+    assert!(ok_out.contains("queries=1 anomalies=0"));
+
+    // Fail-closed: --allowed-resolver rejected on --format dns (no destination IP)
+    let bad_dns = run(&[
+        "replay",
+        "--fixture",
+        "tests/fixtures/dns-query-a.hex",
+        "--format",
+        "dns",
+        "--allowed-resolver",
+        "192.0.2.53",
+    ]);
+    assert_eq!(bad_dns.status.code(), Some(2));
+
+    // Capture accepts --detect-anomalies and --allowed-resolver before failing on invalid duration
+    let cap_bad_dur = run(&[
+        "capture",
+        "--interface",
+        "en0",
+        "--duration",
+        "0",
+        "--detect-anomalies",
+        "--allowed-resolver",
+        "192.0.2.53",
+    ]);
+    assert_eq!(cap_bad_dur.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&cap_bad_dur.stderr).contains("duration"),
+        "capture should accept anomaly flags and reject duration=0"
+    );
+
+    // Unknown capture flag at end reports unknown flag (not missing value)
+    let cap_unknown = run(&[
+        "capture",
+        "--interface",
+        "en0",
+        "--duration",
+        "1",
+        "--bogus-flag",
+    ]);
+    assert_eq!(cap_unknown.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&cap_unknown.stderr).contains("未知"));
+}

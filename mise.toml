@@ -33,6 +33,7 @@ run = [
   "mise run learn:bpf",
   "mise run learn:checksum",
   "mise run learn:ipv6-options",
+  "mise run learn:anomaly",
   "mise run learn:filter",
 ]
 
@@ -66,6 +67,10 @@ run = [
 [tasks."learn:bpf"]
 description = "人工BPFの2レコードを再生"
 run = "cargo run --locked -- replay --fixture tests/fixtures/bpf-two-records.hex --format bpf-darwin --show-names"
+
+[tasks."learn:anomaly"]
+description = "オフラインfixtureでDNS異常検知（トンネル・未許可リゾルバ）を実行"
+run = "cargo run --locked -- replay --fixture tests/fixtures/query-a.hex --detect-anomalies"
 
 [tasks."learn:filter"]
 description = "macOSのオフライン評価器でfilterを検証"

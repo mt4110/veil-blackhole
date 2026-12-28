@@ -1,8 +1,10 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
+use veil_blackhole::anomaly::{DnsAnomalyPolicy, inspect_dns_query, inspect_packet_query};
 use veil_blackhole::bpf::CaptureOptions;
 
 use veil_blackhole::decode::{DLT_EN10MB, decode_frame_checked, decode_frame_offline};
@@ -16,8 +18,10 @@ const HELP: &str = "veil-blackhole — Phase 1 読み取り専用DNSアナライ
 使い方:
   veil-blackhole replay --fixture PATH [--format ethernet|dns|bpf-darwin]
                         [--show-names] [--show-endpoints] [--verify-checksums]
+                        [--detect-anomalies] [--allowed-resolver IP]...
   veil-blackhole capture --interface NAME --duration SECONDS
                          [--show-names] [--show-endpoints]
+                         [--detect-anomalies] [--allowed-resolver IP]...
 
 fixtureはASCII hexの通常ファイルです（最大1 MiB）。既定formatはethernet。
 既定は集計のみ。名前/IPは明示表示。replayの--verify-checksumsでIP/UDPを検証。
@@ -40,6 +44,8 @@ struct Replay {
     verify_checksums: bool,
     show_names: bool,
     show_endpoints: bool,
+    detect_anomalies: bool,
+    allowed_resolvers: Vec<IpAddr>,
 }
 
 enum Command {
@@ -64,6 +70,8 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
         let mut duration = None;
         let mut show_names = false;
         let mut show_endpoints = false;
+        let mut explicit_detect_anomalies = false;
+        let mut allowed_resolvers = Vec::new();
         let mut i = 1;
         while i < args.len() {
             if args[i] == "--show-names" && !show_names {
@@ -76,8 +84,23 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
                 i += 1;
                 continue;
             }
-            let value = args.get(i + 1).ok_or("capture引数の値がありません")?;
+            if args[i] == "--detect-anomalies" && !explicit_detect_anomalies {
+                explicit_detect_anomalies = true;
+                i += 1;
+                continue;
+            }
+            if args[i] == "--allowed-resolver" {
+                let ip: IpAddr = args
+                    .get(i + 1)
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("--allowed-resolverには有効なIPアドレスを指定してください")?;
+                allowed_resolvers.push(ip);
+                i += 2;
+                continue;
+            }
             if args[i] == "--interface" && interface.is_none() {
+                let value = args.get(i + 1).ok_or("capture引数の値がありません")?;
                 interface = Some(
                     value
                         .to_str()
@@ -85,6 +108,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
                         .ok_or("interfaceが不正です")?,
                 );
             } else if args[i] == "--duration" && duration.is_none() {
+                let value = args.get(i + 1).ok_or("capture引数の値がありません")?;
                 duration = Some(
                     value
                         .to_str()
@@ -100,11 +124,14 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
         if interface.is_none() || duration.is_none() {
             return Err("captureには--interfaceと--durationが必要です");
         }
+        let detect_anomalies = explicit_detect_anomalies || !allowed_resolvers.is_empty();
         let options = CaptureOptions {
             interface: interface.expect("checked interface").to_owned(),
             duration: Duration::from_secs(u64::from(duration.expect("checked duration"))),
             show_names,
             show_endpoints,
+            detect_anomalies,
+            allowed_resolvers,
         };
         options
             .validate()
@@ -119,6 +146,8 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
     let mut verify_checksums = false;
     let mut show_names = false;
     let mut show_endpoints = false;
+    let mut explicit_detect_anomalies = false;
+    let mut allowed_resolvers = Vec::new();
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--show-names" && !show_names {
@@ -130,6 +159,17 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
         } else if args[i] == "--verify-checksums" && !verify_checksums {
             verify_checksums = true;
             i += 1;
+        } else if args[i] == "--detect-anomalies" && !explicit_detect_anomalies {
+            explicit_detect_anomalies = true;
+            i += 1;
+        } else if args[i] == "--allowed-resolver" {
+            let ip: IpAddr = args
+                .get(i + 1)
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse().ok())
+                .ok_or("--allowed-resolverには有効なIPアドレスを指定してください")?;
+            allowed_resolvers.push(ip);
+            i += 2;
         } else if args[i] == "--fixture" && path.is_none() {
             path = Some(PathBuf::from(
                 args.get(i + 1).ok_or("fixtureの値がありません")?,
@@ -150,18 +190,25 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
     if verify_checksums && matches!(format, Some(Format::Dns)) {
         return Err("DNS単体にはIP/UDP headerがなくチェックサム検証できません");
     }
+    if !allowed_resolvers.is_empty() && matches!(format, Some(Format::Dns)) {
+        return Err("DNS単体には宛先IPがなく--allowed-resolverを検証できません");
+    }
+    let detect_anomalies = explicit_detect_anomalies || !allowed_resolvers.is_empty();
     Ok(Command::Replay(Replay {
         path: path.ok_or("--fixtureが必要です")?,
         format: format.unwrap_or(Format::Ethernet),
         verify_checksums,
         show_names,
         show_endpoints,
+        detect_anomalies,
+        allowed_resolvers,
     }))
 }
 
 #[derive(Default)]
 struct Counts {
     queries: usize,
+    anomalies: usize,
     unsupported: usize,
     malformed: usize,
     truncated: usize,
@@ -185,6 +232,7 @@ fn display_frame(
     out: &mut impl Write,
     frame: &[u8],
     options: &Replay,
+    anomaly_policy: Option<&DnsAnomalyPolicy>,
     counts: &mut Counts,
 ) -> io::Result<()> {
     let decoded = if options.verify_checksums {
@@ -210,6 +258,17 @@ fn display_frame(
                     std::net::SocketAddr::new(packet.source_ip, packet.source_port),
                     std::net::SocketAddr::new(packet.destination_ip, packet.destination_port)
                 )?;
+            }
+            if let Some(policy) = anomaly_policy {
+                let verdict = inspect_packet_query(&packet, policy);
+                if verdict.anomalous {
+                    counts.anomalies += 1;
+                    writeln!(
+                        out,
+                        "anomaly reasons={}",
+                        verdict.format_reasons(options.show_endpoints)
+                    )?;
+                }
             }
         }
         Err(error) => record_error(out, error, counts)?,
@@ -265,6 +324,10 @@ fn replay(options: &Replay, out: &mut impl Write) -> Result<i32, &'static str> {
         Err(_) => return Err("fixtureは最大1 MiBの偶数桁ASCII hexで指定してください"),
     };
     let mut counts = Counts::default();
+    let anomaly_policy = options.detect_anomalies.then(|| DnsAnomalyPolicy {
+        allowed_resolvers: options.allowed_resolvers.clone(),
+        ..Default::default()
+    });
     let mut render = || -> io::Result<()> {
         writeln!(
             out,
@@ -276,11 +339,24 @@ fn replay(options: &Replay, out: &mut impl Write) -> Result<i32, &'static str> {
             }
         )?;
         match options.format {
-            Format::Ethernet => display_frame(out, &bytes, options, &mut counts)?,
+            Format::Ethernet => {
+                display_frame(out, &bytes, options, anomaly_policy.as_ref(), &mut counts)?
+            }
             Format::Dns => match decode_query(&bytes) {
                 Ok(query) => {
                     counts.queries += 1;
                     display_query(out, &query, options.show_names)?;
+                    if let Some(policy) = &anomaly_policy {
+                        let verdict = inspect_dns_query(&query, policy);
+                        if verdict.anomalous {
+                            counts.anomalies += 1;
+                            writeln!(
+                                out,
+                                "anomaly reasons={}",
+                                verdict.format_reasons(options.show_endpoints)
+                            )?;
+                        }
+                    }
                 }
                 Err(error) => record_error(out, error, &mut counts)?,
             },
@@ -290,18 +366,36 @@ fn replay(options: &Replay, out: &mut impl Write) -> Result<i32, &'static str> {
                         if record.truncated {
                             record_error(out, DecodeError::TruncatedCapture, &mut counts)?;
                         } else {
-                            display_frame(out, record.frame, options, &mut counts)?;
+                            display_frame(
+                                out,
+                                record.frame,
+                                options,
+                                anomaly_policy.as_ref(),
+                                &mut counts,
+                            )?;
                         }
                     }
                 }
                 Err(error) => record_error(out, error, &mut counts)?,
             },
         }
-        writeln!(
-            out,
-            "queries={} unsupported={} malformed={} truncated={}",
-            counts.queries, counts.unsupported, counts.malformed, counts.truncated
-        )
+        if options.detect_anomalies {
+            writeln!(
+                out,
+                "queries={} anomalies={} unsupported={} malformed={} truncated={}",
+                counts.queries,
+                counts.anomalies,
+                counts.unsupported,
+                counts.malformed,
+                counts.truncated
+            )
+        } else {
+            writeln!(
+                out,
+                "queries={} unsupported={} malformed={} truncated={}",
+                counts.queries, counts.unsupported, counts.malformed, counts.truncated
+            )
+        }
     };
     if let Err(error) = render() {
         return if error.kind() == io::ErrorKind::BrokenPipe {
@@ -328,21 +422,38 @@ fn main() {
             0
         }
         Ok(Command::Capture(options)) => {
+            let detect_anomalies = options.detect_anomalies;
             let mut out = io::stdout().lock();
             match veil_blackhole::bpf::capture(options, &mut out) {
                 Ok(counts) => {
-                    let result = writeln!(
-                        out,
-                        "queries={} unsupported={} malformed={} truncated={} display_dropped={} kernel_received={} kernel_dropped={} interrupted={}",
-                        counts.queries,
-                        counts.unsupported,
-                        counts.malformed,
-                        counts.truncated,
-                        counts.display_dropped,
-                        counts.kernel_received,
-                        counts.kernel_dropped,
-                        counts.interrupted
-                    );
+                    let result = if detect_anomalies {
+                        writeln!(
+                            out,
+                            "queries={} anomalies={} unsupported={} malformed={} truncated={} display_dropped={} kernel_received={} kernel_dropped={} interrupted={}",
+                            counts.queries,
+                            counts.anomalies,
+                            counts.unsupported,
+                            counts.malformed,
+                            counts.truncated,
+                            counts.display_dropped,
+                            counts.kernel_received,
+                            counts.kernel_dropped,
+                            counts.interrupted
+                        )
+                    } else {
+                        writeln!(
+                            out,
+                            "queries={} unsupported={} malformed={} truncated={} display_dropped={} kernel_received={} kernel_dropped={} interrupted={}",
+                            counts.queries,
+                            counts.unsupported,
+                            counts.malformed,
+                            counts.truncated,
+                            counts.display_dropped,
+                            counts.kernel_received,
+                            counts.kernel_dropped,
+                            counts.interrupted
+                        )
+                    };
                     if result.is_err() {
                         3
                     } else if counts.interrupted {

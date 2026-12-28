@@ -1,5 +1,6 @@
 //! Read-only capture and decoders. There is no packet sender.
 
+pub mod anomaly;
 pub mod bpf;
 pub mod decode;
 pub mod dns;
