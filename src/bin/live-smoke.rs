@@ -46,7 +46,7 @@ trait CaptureHandle {
 
 struct PipeCaptureHandle {
     child: Child,
-    rx: Receiver<io::Result<Vec<u8>>>,
+    rx: Option<Receiver<io::Result<Vec<u8>>>>,
     reader_thread: Option<JoinHandle<()>>,
     eof: bool,
 }
@@ -86,16 +86,28 @@ impl PipeCaptureHandle {
 
         Ok(Self {
             child,
-            rx,
+            rx: Some(rx),
             reader_thread: Some(reader_thread),
             eof: false,
         })
     }
 
+    fn disconnect_reader(&mut self) {
+        self.eof = true;
+        drop(self.rx.take());
+    }
+
     fn join_reader(&mut self) {
+        self.disconnect_reader();
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+impl Drop for PipeCaptureHandle {
+    fn drop(&mut self) {
+        self.disconnect_reader();
     }
 }
 
@@ -116,7 +128,11 @@ impl CaptureHandle for PipeCaptureHandle {
         if self.eof {
             return ReadChunk::Eof;
         }
-        match self.rx.recv_timeout(timeout) {
+        let Some(rx) = self.rx.as_ref() else {
+            self.eof = true;
+            return ReadChunk::Eof;
+        };
+        match rx.recv_timeout(timeout) {
             Ok(Ok(bytes)) => ReadChunk::Data(bytes),
             Ok(Err(_)) => ReadChunk::Error,
             Err(RecvTimeoutError::Timeout) => ReadChunk::Timeout,
@@ -134,7 +150,11 @@ impl CaptureHandle for PipeCaptureHandle {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(SmokeError::OsOrTimeout);
             };
-            match self.rx.recv_timeout(remaining) {
+            let Some(rx) = self.rx.as_ref() else {
+                self.eof = true;
+                break;
+            };
+            match rx.recv_timeout(remaining) {
                 Ok(Ok(bytes)) => collected.extend_from_slice(&bytes),
                 Ok(Err(_)) => return Err(SmokeError::OsOrTimeout),
                 Err(RecvTimeoutError::Timeout) => return Err(SmokeError::OsOrTimeout),
@@ -162,6 +182,9 @@ impl CaptureHandle for PipeCaptureHandle {
     }
 
     fn wait_exit(&mut self, timeout: Duration) -> Result<(), SmokeError> {
+        // Disconnect the bounded channel receiver before waiting so a blocked
+        // reader thread exits promptly instead of deadlocking join_reader().
+        self.disconnect_reader();
         let deadline = Instant::now() + timeout;
         loop {
             match self.child.try_wait() {
@@ -247,7 +270,18 @@ fn parse_resolv_conf_v6_servers(content: &str) -> Vec<String> {
         let Some(server) = rest.split_whitespace().next() else {
             continue;
         };
-        if let Ok(IpAddr::V6(v6)) = server.parse::<IpAddr>()
+        let (addr_part, valid_scope) = match server.split_once('%') {
+            Some((addr, scope)) => (
+                addr,
+                !scope.is_empty()
+                    && scope.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+                    }),
+            ),
+            None => (server, true),
+        };
+        if valid_scope
+            && let Ok(IpAddr::V6(v6)) = addr_part.parse::<IpAddr>()
             && v6.to_ipv4_mapped().is_none()
         {
             servers.push(server.to_owned());
@@ -866,9 +900,32 @@ mod tests {
     }
 
     #[test]
+    fn large_startup_output_above_channel_capacity_stops_and_reaps_child() {
+        let mut env = RealPipeTestEnv::new(
+            "dd if=/dev/zero bs=4096 count=256 2>/dev/null; exec sleep 2",
+            Duration::from_secs(2),
+        );
+        let mut out = Vec::new();
+        let started = Instant::now();
+        let result = run_with_env(&mut env, &[], Path::new("/fake/veil-blackhole"), &mut out);
+        let elapsed = started.elapsed();
+
+        assert!(matches!(result, Err(SmokeError::Runtime(_))));
+        assert!(env.queries.is_empty());
+        assert_eq!(env.stops.len(), 1);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cleanup must not deadlock on full reader channel, got {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn parsers_handle_resolv_conf_route_and_counts() {
-        let resolv = "# comment\nnameserver 192.0.2.1\nnameserver ::ffff:192.0.2.1\nnameserver 2001:db8::53\n";
-        assert_eq!(parse_resolv_conf_v6_servers(resolv), vec!["2001:db8::53"]);
+        let resolv = "# comment\nnameserver 192.0.2.1\nnameserver 192.0.2.1%en0\nnameserver ::ffff:192.0.2.1\nnameserver fe80::1%\nnameserver fe80::1%en0\nnameserver 2001:db8::53\n";
+        assert_eq!(
+            parse_resolv_conf_v6_servers(resolv),
+            vec!["fe80::1%en0", "2001:db8::53"]
+        );
 
         let route = "   route to: 2001:db8::53\n  interface: en0\n";
         assert_eq!(parse_route_interface(route), Some("en0"));
