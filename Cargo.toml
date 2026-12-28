@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.98.1"
 publish = false
+default-run = "veil-blackhole"
 description = "Read-only macOS DNS analyzer for the veil-blackhole Phase 1 study"
 
 [dependencies]

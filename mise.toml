@@ -10,7 +10,7 @@ description = "Live試験用のrelease版を一般ユーザーでビルド"
 run = "cargo build --release --locked"
 
 [tasks.test]
-description = "RustとPythonの回帰試験"
+description = "Rustの回帰試験"
 run = "make test"
 
 [tasks.lint]
@@ -69,13 +69,13 @@ run = "cargo run --locked -- replay --fixture tests/fixtures/bpf-two-records.hex
 
 [tasks."learn:filter"]
 description = "macOSのオフライン評価器でfilterを検証"
-run = "python3 scripts/check-native-filter.py"
+run = "cargo run --locked --bin check-native-filter"
 
 [tasks.live-preflight]
 description = "既存resolverの経路だけ確認（取得・送信なし）"
-run = "python3 scripts/live-smoke.py --check"
+run = "cargo run --locked --bin live-smoke -- --check"
 
 [tasks.live-smoke]
 description = "10秒取得＋既存resolverへのテストDNS query 1回"
 depends = ["build-release"]
-run = "python3 scripts/live-smoke.py"
+run = "cargo run --locked --bin live-smoke"
