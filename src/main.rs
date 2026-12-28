@@ -1,8 +1,10 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
+use veil_blackhole::anomaly::{DnsAnomalyPolicy, inspect_dns_query, inspect_packet_query};
 use veil_blackhole::bpf::CaptureOptions;
 
 use veil_blackhole::decode::{DLT_EN10MB, decode_frame_checked, decode_frame_offline};
@@ -16,6 +18,7 @@ const HELP: &str = "veil-blackhole — Phase 1 読み取り専用DNSアナライ
 使い方:
   veil-blackhole replay --fixture PATH [--format ethernet|dns|bpf-darwin]
                         [--show-names] [--show-endpoints] [--verify-checksums]
+                        [--detect-anomalies] [--allowed-resolver IP]...
   veil-blackhole capture --interface NAME --duration SECONDS
                          [--show-names] [--show-endpoints]
 
@@ -40,6 +43,8 @@ struct Replay {
     verify_checksums: bool,
     show_names: bool,
     show_endpoints: bool,
+    detect_anomalies: bool,
+    allowed_resolvers: Vec<IpAddr>,
 }
 
 enum Command {
@@ -119,6 +124,8 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
     let mut verify_checksums = false;
     let mut show_names = false;
     let mut show_endpoints = false;
+    let mut explicit_detect_anomalies = false;
+    let mut allowed_resolvers = Vec::new();
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--show-names" && !show_names {
@@ -130,6 +137,17 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
         } else if args[i] == "--verify-checksums" && !verify_checksums {
             verify_checksums = true;
             i += 1;
+        } else if args[i] == "--detect-anomalies" && !explicit_detect_anomalies {
+            explicit_detect_anomalies = true;
+            i += 1;
+        } else if args[i] == "--allowed-resolver" {
+            let ip: IpAddr = args
+                .get(i + 1)
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse().ok())
+                .ok_or("--allowed-resolverには有効なIPアドレスを指定してください")?;
+            allowed_resolvers.push(ip);
+            i += 2;
         } else if args[i] == "--fixture" && path.is_none() {
             path = Some(PathBuf::from(
                 args.get(i + 1).ok_or("fixtureの値がありません")?,
@@ -150,18 +168,22 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
     if verify_checksums && matches!(format, Some(Format::Dns)) {
         return Err("DNS単体にはIP/UDP headerがなくチェックサム検証できません");
     }
+    let detect_anomalies = explicit_detect_anomalies || !allowed_resolvers.is_empty();
     Ok(Command::Replay(Replay {
         path: path.ok_or("--fixtureが必要です")?,
         format: format.unwrap_or(Format::Ethernet),
         verify_checksums,
         show_names,
         show_endpoints,
+        detect_anomalies,
+        allowed_resolvers,
     }))
 }
 
 #[derive(Default)]
 struct Counts {
     queries: usize,
+    anomalies: usize,
     unsupported: usize,
     malformed: usize,
     truncated: usize,
@@ -210,6 +232,17 @@ fn display_frame(
                     std::net::SocketAddr::new(packet.source_ip, packet.source_port),
                     std::net::SocketAddr::new(packet.destination_ip, packet.destination_port)
                 )?;
+            }
+            if options.detect_anomalies {
+                let policy = DnsAnomalyPolicy {
+                    allowed_resolvers: options.allowed_resolvers.clone(),
+                    ..Default::default()
+                };
+                let verdict = inspect_packet_query(&packet, &policy);
+                if verdict.anomalous {
+                    counts.anomalies += 1;
+                    writeln!(out, "anomaly reasons={:?}", verdict.reasons)?;
+                }
             }
         }
         Err(error) => record_error(out, error, counts)?,
@@ -281,6 +314,17 @@ fn replay(options: &Replay, out: &mut impl Write) -> Result<i32, &'static str> {
                 Ok(query) => {
                     counts.queries += 1;
                     display_query(out, &query, options.show_names)?;
+                    if options.detect_anomalies {
+                        let policy = DnsAnomalyPolicy {
+                            allowed_resolvers: options.allowed_resolvers.clone(),
+                            ..Default::default()
+                        };
+                        let verdict = inspect_dns_query(&query, &policy);
+                        if verdict.anomalous {
+                            counts.anomalies += 1;
+                            writeln!(out, "anomaly reasons={:?}", verdict.reasons)?;
+                        }
+                    }
                 }
                 Err(error) => record_error(out, error, &mut counts)?,
             },
@@ -297,11 +341,23 @@ fn replay(options: &Replay, out: &mut impl Write) -> Result<i32, &'static str> {
                 Err(error) => record_error(out, error, &mut counts)?,
             },
         }
-        writeln!(
-            out,
-            "queries={} unsupported={} malformed={} truncated={}",
-            counts.queries, counts.unsupported, counts.malformed, counts.truncated
-        )
+        if options.detect_anomalies {
+            writeln!(
+                out,
+                "queries={} anomalies={} unsupported={} malformed={} truncated={}",
+                counts.queries,
+                counts.anomalies,
+                counts.unsupported,
+                counts.malformed,
+                counts.truncated
+            )
+        } else {
+            writeln!(
+                out,
+                "queries={} unsupported={} malformed={} truncated={}",
+                counts.queries, counts.unsupported, counts.malformed, counts.truncated
+            )
+        }
     };
     if let Err(error) = render() {
         return if error.kind() == io::ErrorKind::BrokenPipe {
