@@ -10,7 +10,7 @@ description = "Live試験用のrelease版を一般ユーザーでビルド"
 run = "cargo build --release --locked"
 
 [tasks.test]
-description = "RustとPythonの回帰試験"
+description = "Pure Rust 回帰試験"
 run = "make test"
 
 [tasks.lint]
@@ -33,6 +33,7 @@ run = [
   "mise run learn:bpf",
   "mise run learn:checksum",
   "mise run learn:ipv6-options",
+  "mise run learn:anomaly",
   "mise run learn:filter",
 ]
 
@@ -67,15 +68,10 @@ run = [
 description = "人工BPFの2レコードを再生"
 run = "cargo run --locked -- replay --fixture tests/fixtures/bpf-two-records.hex --format bpf-darwin --show-names"
 
+[tasks."learn:anomaly"]
+description = "オフラインfixtureでDNS異常検知（トンネル・未許可リゾルバ）を実行"
+run = "cargo run --locked -- replay --fixture tests/fixtures/query-a.hex --detect-anomalies"
+
 [tasks."learn:filter"]
-description = "macOSのオフライン評価器でfilterを検証"
-run = "python3 scripts/check-native-filter.py"
-
-[tasks.live-preflight]
-description = "既存resolverの経路だけ確認（取得・送信なし）"
-run = "python3 scripts/live-smoke.py --check"
-
-[tasks.live-smoke]
-description = "10秒取得＋既存resolverへのテストDNS query 1回"
-depends = ["build-release"]
-run = "python3 scripts/live-smoke.py"
+description = "macOSのオフライン評価器（Pure Rust + libpcap）でfilterを検証"
+run = "cargo run --locked --example check_native_filter"

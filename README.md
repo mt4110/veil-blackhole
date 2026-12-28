@@ -1,18 +1,15 @@
 # veil-blackhole
 
-## [ARCHIVED] The Silent Observer (2026)
+## The Silent Observer — Pure-Rust macOS `/dev/bpf*` Read-Only DNS Observer & Anomaly Detector
 
-本リポジトリは、macOSのカーネルインターフェース（`/dev/bpf*`）を直接開き、自身の平文DNSトラフィックを観測する「読み取り専用の生BPFスニッファ」です。余分な層を重ねず、流れてきたバイト列を一枚ずつ読み解く、小さな観測眼を作りました。
+本リポジトリは、macOSのカーネルインターフェース（`/dev/bpf*`）を直接開き、自身の平文DNSトラフィックを観測・異常検知する「Pure Rust 読み取り専用の生BPFスニッファ」です。`libpcap` に依存せず読み取り専用の FD を開き、必要な初期化を終えたら特権を降格します。
 
-便利なAPIとマネージドサービスの向こう側で、OSは何をしているのか。取得処理ではlibpcapに依存せず、読み取り専用のFDを開き、必要な初期化を終えたら特権を降格する。抽象化を一枚ずつめくり、パケットと権限の境界に向き合った、泥臭い低レイヤー実装をここに残します。
+Veil 多層防御スタックの **L2（データリンク／ローカル DNS 観測層）** としてアーカイブから復帰し、以下の Pure Rust 異常検知機能（ゼロ Python）を備えます。
 
-あらゆる通信が暗号化と抽象化のベールに包まれても、自分の端末で何が起きているのかを、自分の目で確かめたい気持ちは残ります。またその問いに向き合う日が来たら、この「深淵の眼」の封印を解いてください。Web3やブロックチェーンが当たり前になった頃に、ふと思い出すのもよいかもしれません。
+- `--detect-anomalies`: 高エントロピラベル／長ラベル・長 FQDN・多ラベル・16 進/Base32 疑い・8 進/IP 偽装による DNS トンネリング兆候を読み取り専用で検知
+- `--allowed-resolver <IP>`: 許可リゾルバ以外の未許可 DNS 宛先への問い合わせを検知
 
-その時まで、このリポジトリは事象の地平の向こうで、静かな眠りにつきます。
-
-**保管時点の境界：** 観測対象は対応範囲内の平文DNSです。暗号化通信の復号、全通信の完全捕捉、通信遮断は行いません。macOSのBPFとLinuxのeBPFは別の仕組みです。クラウドでの制約はサービス・実行環境ごとに異なり、クラウド全般で動かせないという意味ではありません。Web3の普及も動作の必須条件ではありません。
-
-2026-10-27、研究実装として公開アーカイブ化しました。継続的な保守・脆弱性修正は予定していません。以下は保管時点の仕様と手順であり、今後のOS・依存関係での動作は未確認です。
+**設計上の境界：** 観測対象は対応範囲内の平文 DNS です。暗号化通信の復号、全通信の完全捕捉、パケット送信・遮断は行いません。macOS の BPF と Linux の eBPF は別の仕組みです。
 
 ## 保管する実装
 
@@ -105,7 +102,7 @@ Liveの終了コードは0=時間満了、3=初期化・取得・出力エラー
 cargo test --locked
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
-python3 scripts/check-native-filter.py
+cargo run --locked --example check_native_filter
 ```
 
 [fixtureの出所と期待値](tests/fixtures/README.md)、[オフライン検証記録](docs/VALIDATION.md)、[Live実装の検証記録](docs/LIVE_VALIDATION.md)を参照してください。macOSのビルドにはXcode Command Line Tools等のSDK/C compilerが必要です。独立filter試験はmacOS付属libpcapのオフライン評価器を使い、アプリ自体はlibpcapへリンクしません。オフライン試験の成功は、BPF・権限降格・実通信の動作確認とは別です。
