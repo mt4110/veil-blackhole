@@ -4,21 +4,13 @@ use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-use veil_blackhole::filter::query_filter;
+use veil_blackhole::filter::{SNAPLEN, query_filter};
+use veil_blackhole::fixture::decode_hex;
 
 fn decode_hex_fixture(root: &std::path::Path, name: &str) -> Vec<u8> {
-    let raw = fs::read_to_string(root.join("tests/fixtures").join(name))
+    let raw = fs::read(root.join("tests/fixtures").join(name))
         .unwrap_or_else(|err| panic!("failed to read fixture {name}: {err}"));
-    let hex_chars: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let (pairs, remainder) = hex_chars.as_chunks::<2>();
-    assert!(remainder.is_empty(), "fixture {name} has odd hex length");
-    let mut out = Vec::with_capacity(pairs.len());
-    for pair in pairs {
-        let hi = (pair[0] as char).to_digit(16).expect("valid hex") as u8;
-        let lo = (pair[1] as char).to_digit(16).expect("valid hex") as u8;
-        out.push((hi << 4) | lo);
-    }
-    out
+    decode_hex(&raw).unwrap_or_else(|err| panic!("invalid hex fixture {name}: {err}"))
 }
 
 fn main() -> ExitCode {
@@ -120,7 +112,7 @@ fn main() -> ExitCode {
         )
         .unwrap();
         src.push_str("unsigned int result = pcap_offline_filter(&program, &header, data);\n");
-        let expected = if *accepted { 65589u32 } else { 0u32 };
+        let expected = if *accepted { SNAPLEN } else { 0u32 };
         writeln!(
             src,
             "if (result != {expected}U) {{ fprintf(stderr, \"case {number}: %u\\n\", result); return 1; }}\n}}"

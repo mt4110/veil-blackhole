@@ -29,7 +29,7 @@ fmt、clippy（warningsをerror扱い）、release buildが成功した。依存
 
 `--check`はresolver経路の確認だけでdevice openとquery送信を行わない。取得開始が失敗した場合もqueryを送らない。Python mock試験ではこの順序と、名前/IP非表示、解析不正がある場合の不合格を確認した。observed判定はquery countが非zeroでmalformed/truncatedが0の終了結果であり、送った1件と個別に同定した保証ではない。digの応答成否は別に表示する。
 
-Codex側で--checkは成功した。実機試験scriptも起動したが、sudo認証が共有されず、BPF取得開始前に終了し、queryは送信されなかった。認証済みTerminalの自動操作もツールの安全制限で拒否されたため、他のUI操作手段へ迂回していない。今回のIPv6版での実read/decoder成功は、利用者のターミナルでのscript実行結果を待つ状態である。以前のIPv4版で確認した時間満了・Ctrl-C結果をIPv6版の実機結果へ置き換えない。
+自動検証側で--checkは成功した。実機試験scriptも起動したが、sudo認証が共有されず、BPF取得開始前に終了し、queryは送信されなかった。認証済みTerminalの自動操作も安全制限で拒否されたため、他のUI操作手段へ迂回していない。今回のIPv6版での実read/decoder成功は、利用者のターミナルでのscript実行結果を待つ状態である。以前のIPv4版で確認した時間満了・Ctrl-C結果をIPv6版の実機結果へ置き換えない。
 
 ## 実機BPFレコード不具合の修正
 
@@ -45,7 +45,7 @@ BPF構造不正時のerrorに固定の失敗理由、read byte数、最初のrec
 
 ## 修正後の実機試験成功
 
-利用者が認証済みの同じターミナルで修正版のlive-smoke.pyを実行し、次の出力を共有した。Codexが独立に採取した結果ではなく、利用者提供の実行結果を証拠として記録する。
+利用者が認証済みの同じターミナルで修正版の検証手順を実行し、次の出力を共有した。自動検証環境が独立に採取した結果ではなく、利用者提供の実行結果を証拠として記録する。
 
 ```text
 preflight interface=en0 resolver_transport=IPv6 names=false endpoints=false

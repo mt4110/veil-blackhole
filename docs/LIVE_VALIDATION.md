@@ -58,7 +58,7 @@ sudoがパスワード認証を要求して終了したため、アプリのLive
 
 ## 利用者のターミナルで確認した実機結果
 
-2026年10月6日 JST、利用者が同じ認証済みターミナルでrelease binaryを実行し、出力を共有した。Codex側で取得したログではなく、利用者から提供された実行結果を証拠として扱う。interfaceはen0、名前・endpoint表示は無効、生packet保存なし。
+2026年10月6日 JST、利用者が同じ認証済みターミナルでrelease binaryを実行し、出力を共有した。自動検証側で取得したログではなく、利用者から提供された実行結果を証拠として扱う。interfaceはen0、名前・endpoint表示は無効、生packet保存なし。
 
 | 試験 | queries | kernel_received | kernel_dropped | interrupted | exit |
 | --- | --- | --- | --- | --- | --- |

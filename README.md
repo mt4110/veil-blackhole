@@ -34,7 +34,7 @@ mise run check
 mise run learn:ipv4
 ```
 
-`mise tasks`でコマンド一覧を表示します。[コマンドで遊ぶ学習ガイド](docs/LEARNING.md)には、IPv4/IPv6の比較、異常入力、人工パケットの変更、短時間の実機観察をまとめています。Python 3、make、macOS SDK/C compilerはホスト環境を使います。`sudo mise`や`sudo cargo`は使わず、Live取得に必要な権限だけを完成済みバイナリに渡します。
+`mise tasks`でコマンド一覧を表示します。[コマンドで遊ぶ学習ガイド](docs/LEARNING.md)には、IPv4/IPv6の比較、異常入力、人工パケットの変更、短時間の実機観察をまとめています。makeとmacOS SDK/C compilerはホスト環境を使います（Python 依存なし）。`sudo mise`や`sudo cargo`は使わず、Live取得に必要な権限だけを完成済みバイナリに渡します。
 
 検証した環境はApple silicon、macOS 27.0.1、Rust 1.98.1です。Rustの数値versionを`rust-toolchain.toml`、依存を`Cargo.lock`で固定しています。一般ユーザーで実行してください。
 
@@ -113,18 +113,18 @@ cargo run --locked --example check_native_filter
 mise run check-ci
 ```
 
-macOSで回帰試験・整形・Clippy・releaseビルド・オフライン学習コマンド・人工filter検証を実行します。Live取得、resolver経路確認、DNS送信、sudoは含みません。GitHub Actionsも同じタスクをmacos-15で実行する定義です。Rustはrust-toolchain.toml、miseは検証済み2026.1.4、Actionsはcommit SHAで固定しています。SDK/Pythonはrunner付属で、手元のOSとの同一性は保証しません。追加したworkflowのGitHub上での成功はpush後に別途確認が必要です。
+macOSで回帰試験・整形・Clippy・releaseビルド・オフライン学習コマンド・人工filter検証を実行します。Live取得、resolver経路確認、DNS送信、sudoは含みません。GitHub Actionsも同じタスクをmacos-15で実行する定義です。Rustはrust-toolchain.toml、miseは検証済み2026.1.4、Actionsはcommit SHAで固定しています。macOS SDKはrunner付属で、手元のOSとの同一性は保証しません。
 
 ## IPv6対応後の実機試験
 
 既存resolverのIPv6経路に合わせて、IPv6基本header直後のUDP DNSに対応した。[IPv6検証記録](docs/IPV6_VALIDATION.md)に自動試験と未検証事項を記載する。
 
-認証済みの同じターミナルで次を実行すると、取得開始→既存IPv6 resolverへのテストquery 1回→10秒の終了待ちをまとめて行う。script自体にはsudoを付けない。名前・IP・生packetの保存は行わない。
+認証済みの同じターミナルで release バイナリを直接起動し、10 秒間の読み取り専用観測を行える。名前・IP・生packetの保存は既定で行わない。
 
 ```sh
-python3 scripts/live-smoke.py
+mise run build-release
+sudo -v
+sudo -n ./target/release/veil-blackhole capture --interface en0 --duration 10 --detect-anomalies
 ```
 
-認証が切れている場合は、先に同じターミナルで`sudo -v`を実行する。`python3 scripts/live-smoke.py --check`は経路確認だけで、取得とquery送信を行わない。resolver設定の変更や公開DNS serverへの切替は行わない。
-
-起動行は改行までを期限付きで読み、起動確認後に同時に届いた集計も保持する。未確認・EOF・起動出力上限超過では問い合わせを送らない。[部分出力と起動期限の検証](docs/LIVE_STARTUP_VALIDATION.md)は、sudo・BPF・ネットワークを使わないダミー子プロセスでの回帰確認である。
+resolver設定の変更や公開DNS serverへの切替は行わない。起動行の確認および部分出力の境界検証は [部分出力と起動期限の検証](docs/LIVE_STARTUP_VALIDATION.md) を参照。

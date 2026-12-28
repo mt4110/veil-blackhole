@@ -16,7 +16,7 @@ mise exec -- rustc --version
 mise tasks
 ```
 
-Rustの版は`rust-toolchain.toml`が唯一の設定元です。miseはプロジェクトのidiomatic-file設定でこれを読みます。Python 3、make、macOS SDK/C compilerはホスト環境を使います。miseだけでSDKを固定する構成ではありません。一般ユーザーで`mise run check`を実行し、準備を確認できます。
+Rustの版は`rust-toolchain.toml`が唯一の設定元です。miseはプロジェクトのidiomatic-file設定でこれを読みます。make、macOS SDK/C compilerはホスト環境を使います（Python は不要です）。miseだけでSDKを固定する構成ではありません。一般ユーザーで`mise run check`を実行し、準備を確認できます。
 
 ## 1. IPv4とIPv6を比べる
 
@@ -59,15 +59,9 @@ mise exec -- cargo test --locked --test ipv6 extension_fragment_other_transport_
 次はDNS Transaction IDだけを変える実験です。元fixtureを変更せず、Git対象外の`.local/learn`へ新しいファイルを作ります。既存の同名ファイルがあれば上書きせず停止します。
 
 ```sh
-mise exec -- python3 - <<'PY'
-from pathlib import Path
-frame = bytearray.fromhex(Path('tests/fixtures/query-a.hex').read_text())
-frame[42:44] = (7).to_bytes(2, 'big')
-out = Path('.local/learn/query-id-7.hex')
-out.parent.mkdir(parents=True, exist_ok=True)
-with out.open('x') as file:
-    file.write(frame.hex(' ') + '\n')
-PY
+mkdir -p .local/learn
+# 元の 16 進バイト列（offset 42..44 = DNS Transaction ID `12 34`）を `00 07` に置換
+sed 's/12 34/00 07/' tests/fixtures/query-a.hex > .local/learn/query-id-7.hex
 mise exec -- cargo run --locked -- replay --fixture .local/learn/query-id-7.hex --show-names
 ```
 
@@ -85,12 +79,12 @@ macOS付属libpcapのオフライン評価器で人工入力を検証します�
 ## 6. 自分の実通信を短時間だけ観察する
 
 ```sh
-mise run live-preflight
+mise run build-release
 sudo -v
-mise run live-smoke
+sudo -n ./target/release/veil-blackhole capture --interface en0 --duration 10 --detect-anomalies
 ```
 
-現在のhelperは`en0`と既存IPv6 resolverの経路を確認し、10秒取得中に標準の`dig`でテストDNS問い合わせを1回送ります。条件に合わない環境では停止します。scriptとビルドは一般ユーザーで実行し、helperが完成済みバイナリだけを`sudo -n`で起動します。名前・IPを表示せず、生パケットを保存しません。
+ビルドは一般ユーザーで実行し、完成済みバイナリだけを`sudo -n`で起動します。既定で名前・IPを表示せず、生パケットを保存しません。`--detect-anomalies` と `--allowed-resolver <IP>` により、DNS トンネリング兆候や未許可リゾルバ宛先も読み取り専用で検知できます。
 
 `queries>0`は対象DNSを観測した証拠ですが、その1件のテスト問い合わせを個別同定した証拠ではありません。DoH/DoT、TCP、mDNS、VPN、キャッシュ済みの名前解決は対象外なので、ブラウザ操作で件数が増えるとは限りません。
 

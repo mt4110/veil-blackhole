@@ -212,6 +212,8 @@ fn capture_options_are_validated_without_os_access() {
         duration: Duration::from_secs(1),
         show_names: false,
         show_endpoints: false,
+        detect_anomalies: false,
+        allowed_resolvers: Vec::new(),
     };
     assert!(options.validate().is_ok());
     for name in ["", "bad/name", "en0\0", "0123456789012345", "名前"] {

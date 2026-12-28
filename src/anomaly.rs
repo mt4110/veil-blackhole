@@ -2,14 +2,20 @@
 //!
 //! Evaluates decoded outbound `PacketQuery` records without mutating network state or
 //! transmitting any packets:
-//! - Long encoded labels (default `> 32` bytes)
-//! - High Shannon entropy labels (default `>= 3.6` bits/char on labels `>= 18` bytes)
-//! - Aggregate multi-label subdomain entropy / length (`>= 48` concatenated subdomain bytes with
-//!   entropy `>= 3.5`, catching split sub-18-byte Base32/Hex chunks)
+//! - Long encoded labels (default `> 32` bytes for unbroken labels, `> 48` for hyphenated labels)
+//! - High Shannon entropy unbroken label segments (default `>= 3.6` bits/char on segments `>= 18` bytes;
+//!   hyphenated multi-word English hostnames are evaluated per hyphen-delimited segment so normal
+//!   cloud/CDN names do not false-positive)
+//! - Aggregate multi-label subdomain entropy / length (`>= 32` concatenated non-hyphenated subdomain
+//!   bytes with entropy `>= 3.5`, catching split sub-18-byte Base32/Hex chunks)
 //! - Numeric/octal-encoded exfiltration labels (`>= 24` bytes with `>= 80%` ASCII digits)
-//! - Deep subdomain stacking (default `> 6` labels) or excessive QNAME length (default `> 120` bytes)
+//! - Deep subdomain stacking (default `> 6` labels, exempting standard `.in-addr.arpa`/`.ip6.arpa`
+//!   reverse PTR lookups) or excessive QNAME length (default `> 120` bytes)
 //! - Unauthorized DNS resolver destinations when a resolver allowlist is configured (with
 //!   IPv4-mapped IPv6 normalization)
+//!
+//! Boundary: single-packet stateless heuristics cannot detect arbitrarily low-alphabet or
+//! ultra-low-rate covert channels without stateful multi-query rate tracking.
 
 use crate::decode::PacketQuery;
 use crate::dns::DnsQuery;
@@ -18,6 +24,7 @@ use std::net::IpAddr;
 #[derive(Clone, Debug, PartialEq)]
 pub struct DnsAnomalyPolicy {
     pub max_label_len: usize,
+    pub max_hyphenated_label_len: usize,
     pub max_total_len: usize,
     pub max_label_count: usize,
     pub entropy_min_label_len: usize,
@@ -32,11 +39,12 @@ impl Default for DnsAnomalyPolicy {
     fn default() -> Self {
         Self {
             max_label_len: 32,
+            max_hyphenated_label_len: 48,
             max_total_len: 120,
             max_label_count: 6,
             entropy_min_label_len: 18,
             max_label_entropy_bits: 3.6,
-            aggregate_subdomain_min_len: 48,
+            aggregate_subdomain_min_len: 32,
             aggregate_subdomain_max_entropy_bits: 3.5,
             numeric_label_min_len: 24,
             allowed_resolvers: Vec::new(),
@@ -55,6 +63,19 @@ pub enum AnomalyReason {
     UnauthorizedResolver { destination: IpAddr },
 }
 
+impl AnomalyReason {
+    /// Format an anomaly reason while respecting `--show-endpoints` privacy rules.
+    pub fn format_display(&self, show_endpoints: bool) -> String {
+        match self {
+            Self::UnauthorizedResolver { destination } if show_endpoints => {
+                format!("UnauthorizedResolver({destination})")
+            }
+            Self::UnauthorizedResolver { .. } => "UnauthorizedResolver([redacted])".to_owned(),
+            other => format!("{other:?}"),
+        }
+    }
+}
+
 fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
@@ -62,10 +83,47 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+fn is_reverse_ptr_domain(labels: &[Vec<u8>]) -> bool {
+    let n = labels.len();
+    if n < 2 {
+        return false;
+    }
+    labels[n - 1].eq_ignore_ascii_case(b"arpa")
+        && (labels[n - 2].eq_ignore_ascii_case(b"in-addr")
+            || labels[n - 2].eq_ignore_ascii_case(b"ip6"))
+}
+
+fn is_hyphenated_word_label(label: &[u8]) -> bool {
+    if !label.contains(&b'-') {
+        return false;
+    }
+    // Treat as a hyphenated multi-word hostname if split into >=2 non-empty segments
+    // where each segment is short (<= 16 bytes) and ASCII alphanumeric.
+    let mut count = 0usize;
+    for seg in label.split(|&b| b == b'-') {
+        if seg.is_empty() || seg.len() > 16 || !seg.iter().all(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsAnomalyVerdict {
     pub anomalous: bool,
     pub reasons: Vec<AnomalyReason>,
+}
+
+impl DnsAnomalyVerdict {
+    pub fn format_reasons(&self, show_endpoints: bool) -> String {
+        let parts: Vec<String> = self
+            .reasons
+            .iter()
+            .map(|r| r.format_display(show_endpoints))
+            .collect();
+        format!("[{}]", parts.join(", "))
+    }
 }
 
 /// Compute Shannon entropy (bits per byte) of a DNS label, normalized to ASCII lowercase.
@@ -91,33 +149,48 @@ pub fn label_shannon_entropy(label: &[u8]) -> f64 {
 /// Classify a decoded `DnsQuery` against tunneling/exfiltration heuristics.
 pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnomalyVerdict {
     let mut reasons = Vec::new();
-    let total_len: usize = query.labels.iter().map(Vec::len).sum::<usize>() + query.labels.len();
-    if total_len > policy.max_total_len {
+    let mut labels = query.labels.as_slice();
+    while labels.last().is_some_and(Vec::is_empty) {
+        labels = &labels[..labels.len() - 1];
+    }
+    let is_ptr = is_reverse_ptr_domain(labels);
+    let total_len: usize = labels.iter().map(Vec::len).sum::<usize>() + labels.len();
+    if !is_ptr && total_len > policy.max_total_len {
         reasons.push(AnomalyReason::ExcessiveTotalLength {
             len: total_len,
             max: policy.max_total_len,
         });
     }
-    if query.labels.len() > policy.max_label_count {
+    if !is_ptr && labels.len() > policy.max_label_count {
         reasons.push(AnomalyReason::ExcessiveLabelDepth {
-            count: query.labels.len(),
+            count: labels.len(),
             max: policy.max_label_count,
         });
     }
-    for label in &query.labels {
-        if label.len() > policy.max_label_len {
+    for label in labels {
+        let hyphenated_words = is_hyphenated_word_label(label);
+        let max_len = if hyphenated_words {
+            policy.max_hyphenated_label_len
+        } else {
+            policy.max_label_len
+        };
+        if label.len() > max_len {
             reasons.push(AnomalyReason::ExcessiveLabelLength {
                 len: label.len(),
-                max: policy.max_label_len,
+                max: max_len,
             });
         }
-        if label.len() >= policy.entropy_min_label_len {
-            let ent = label_shannon_entropy(label);
-            if ent >= policy.max_label_entropy_bits {
-                reasons.push(AnomalyReason::HighEntropyLabel {
-                    len: label.len(),
-                    entropy_milli: (ent * 1000.0).round() as u32,
-                });
+        // Check unbroken segments (split on `-`) so hyphenated multi-word cloud/CDN hostnames
+        // do not trigger false positives while long unbroken encoded chunks are always caught.
+        for seg in label.split(|&b| b == b'-') {
+            if seg.len() >= policy.entropy_min_label_len {
+                let ent = label_shannon_entropy(seg);
+                if ent >= policy.max_label_entropy_bits {
+                    reasons.push(AnomalyReason::HighEntropyLabel {
+                        len: seg.len(),
+                        entropy_milli: (ent * 1000.0).round() as u32,
+                    });
+                }
             }
         }
         if label.len() >= policy.numeric_label_min_len {
@@ -131,12 +204,15 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
             }
         }
     }
-    // Aggregate multi-label subdomain entropy check (catches split sub-18-byte encoded chunks).
-    if query.labels.len() > 2 {
-        let sub_labels = &query.labels[..query.labels.len() - 2];
+    // Aggregate multi-label subdomain entropy check (catches split sub-18-byte encoded chunks
+    // while ignoring normal hyphenated multi-word hostnames and PTR records).
+    if !is_ptr && labels.len() > 2 {
+        let sub_labels = &labels[..labels.len() - 2];
         let mut concat = Vec::new();
         for l in sub_labels {
-            concat.extend_from_slice(l);
+            if !is_hyphenated_word_label(l) {
+                concat.extend_from_slice(l);
+            }
         }
         if concat.len() >= policy.aggregate_subdomain_min_len {
             let ent = label_shannon_entropy(&concat);
@@ -178,7 +254,7 @@ mod tests {
     use super::*;
     use crate::decode::{DLT_EN10MB, decode_frame};
     use crate::records::decode_darwin_records;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn make_query(domain: &str) -> DnsQuery {
         DnsQuery {
@@ -206,6 +282,13 @@ mod tests {
             "docs.rs",
             "registry.npmjs.org",
             "cloud.debian.org",
+            "production-backend-api.example.com",
+            "objects-githubusercontent.com",
+            "github-production-release-asset.s3.amazonaws.com",
+            "my-app-loadbalancer-1234567890.ap-northeast-1.elb.amazonaws.com",
+            "550e8400-e29b-41d4-a716-446655440000.svc.example.com",
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+            "1.113.0.203.in-addr.arpa",
         ] {
             let v = inspect_dns_query(&make_query(domain), &policy);
             assert!(!v.anomalous, "false positive on {domain}: {:?}", v.reasons);
@@ -234,7 +317,7 @@ mod tests {
         let v3 = inspect_dns_query(&deep, &policy);
         assert!(v3.anomalous, "deep label stacking must be detected");
 
-        // 3b. R1-11 regression: 4x17-char base32 split across labels + 32-char octal label
+        // 3b. Split base32 across sub-18-byte labels (both 68-byte and 47-byte payloads)
         let split_b32 = make_query(
             "mzxw6ytboi2dqnzqg.e3tknrwgy4dsnjxge.4tgnjxgq2dmnzwg43.dknjxgq3tknrwgy4d.ex.co",
         );
@@ -243,6 +326,13 @@ mod tests {
             v_split.anomalous,
             "multi-label split base32 tunneling must be detected"
         );
+        let split_47 = make_query("mzxw6ytboi2dqnzqg.e3tknrwgy4dsnjxge.4tgnjxgq2dmnz.a.b");
+        let v_split47 = inspect_dns_query(&split_47, &policy);
+        assert!(
+            v_split47.anomalous,
+            "47-byte split base32 tunneling must be detected"
+        );
+
         let octal = make_query("01234567012345670123456701234567.c2.co");
         let v_octal = inspect_dns_query(&octal, &policy);
         assert!(v_octal.anomalous, "32-char octal label must be detected");
@@ -261,8 +351,62 @@ mod tests {
                 .any(|r| matches!(r, AnomalyReason::UnauthorizedResolver { .. })),
             "rogue DNS resolver destination must be flagged"
         );
+        assert!(
+            v_rogue.format_reasons(false).contains("[redacted]"),
+            "resolver IP must be redacted when show_endpoints=false"
+        );
         policy.allowed_resolvers.push(pkt.destination_ip);
         let v_ok = inspect_packet_query(&pkt, &policy);
         assert!(!v_ok.anomalous, "allowlisted fixture DNS must pass");
+    }
+
+    #[test]
+    fn normalizes_ipv4_mapped_ipv6_and_matches_native_ipv6_resolvers() {
+        let mut pkt_v4 = decode_frame(
+            DLT_EN10MB,
+            &crate::fixture::decode_hex(include_bytes!("../tests/fixtures/query-a.hex")).unwrap(),
+        )
+        .unwrap();
+        let IpAddr::V4(v4) = pkt_v4.destination_ip else {
+            panic!("expected IPv4 fixture");
+        };
+        let mapped_v6 = IpAddr::V6(v4.to_ipv6_mapped());
+        let policy_mapped = DnsAnomalyPolicy {
+            allowed_resolvers: vec![mapped_v6],
+            ..Default::default()
+        };
+        assert!(!inspect_packet_query(&pkt_v4, &policy_mapped).anomalous);
+
+        pkt_v4.destination_ip = mapped_v6;
+        let policy_v4 = DnsAnomalyPolicy {
+            allowed_resolvers: vec![IpAddr::V4(v4)],
+            ..Default::default()
+        };
+        assert!(!inspect_packet_query(&pkt_v4, &policy_v4).anomalous);
+
+        let pkt_v6 = decode_frame(
+            DLT_EN10MB,
+            &crate::fixture::decode_hex(include_bytes!("../tests/fixtures/query-v6.hex")).unwrap(),
+        )
+        .unwrap();
+        let policy_v6_ok = DnsAnomalyPolicy {
+            allowed_resolvers: vec![IpAddr::V6("2001:db8::53".parse::<Ipv6Addr>().unwrap())],
+            ..Default::default()
+        };
+        assert!(!inspect_packet_query(&pkt_v6, &policy_v6_ok).anomalous);
+
+        let policy_v6_bad = DnsAnomalyPolicy {
+            allowed_resolvers: vec![IpAddr::V6("2001:db8::99".parse::<Ipv6Addr>().unwrap())],
+            ..Default::default()
+        };
+        assert!(inspect_packet_query(&pkt_v6, &policy_v6_bad).anomalous);
+    }
+
+    #[test]
+    fn handles_trailing_empty_label_safely() {
+        let mut q = make_query("mzxw6ytboi2dqnzqg.e3tknrwgy4dsnjxge.4tgnjxgq2dmnz.a.b");
+        q.labels.push(Vec::new());
+        let v = inspect_dns_query(&q, &DnsAnomalyPolicy::default());
+        assert!(v.anomalous);
     }
 }

@@ -1,4 +1,5 @@
 //! Read-only live capture. Parsing starts only after verified privilege reduction.
+use std::net::IpAddr;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -7,6 +8,8 @@ pub struct CaptureOptions {
     pub duration: Duration,
     pub show_names: bool,
     pub show_endpoints: bool,
+    pub detect_anomalies: bool,
+    pub allowed_resolvers: Vec<IpAddr>,
 }
 
 impl CaptureOptions {
@@ -30,6 +33,7 @@ impl CaptureOptions {
 #[derive(Default, Debug)]
 pub struct CaptureCounts {
     pub queries: u64,
+    pub anomalies: u64,
     pub unsupported: u64,
     pub malformed: u64,
     pub truncated: u64,
@@ -43,6 +47,7 @@ pub struct CaptureCounts {
 mod live {
     use super::*;
     use crate::{
+        anomaly::{DnsAnomalyPolicy, inspect_packet_query},
         decode::{DLT_EN10MB, PacketQuery, decode_frame},
         error::DecodeError,
         filter::query_filter,
@@ -119,6 +124,10 @@ mod live {
         let mut next_interface_check = started;
         let mut buffer = vec![0; device.buffer_len()];
         let mut counts = CaptureCounts::default();
+        let anomaly_policy = options.detect_anomalies.then(|| DnsAnomalyPolicy {
+            allowed_resolvers: options.allowed_resolvers.clone(),
+            ..Default::default()
+        });
         while started.elapsed() < options.duration && !stop.load(Ordering::Relaxed) {
             if platform::interrupted() {
                 counts.interrupted = true;
@@ -162,7 +171,13 @@ mod live {
                             return Err("限定filter外の送信元を受信したため停止しました".into());
                         }
                         counts.queries += 1;
-                        if options.show_names || options.show_endpoints {
+                        let is_anomalous = anomaly_policy
+                            .as_ref()
+                            .is_some_and(|policy| inspect_packet_query(&packet, policy).anomalous);
+                        if is_anomalous {
+                            counts.anomalies += 1;
+                        }
+                        if options.show_names || options.show_endpoints || is_anomalous {
                             match events.try_send(packet) {
                                 Ok(()) => (),
                                 Err(mpsc::TrySendError::Full(_)) => counts.display_dropped += 1,
@@ -213,6 +228,10 @@ mod live {
         };
         writeln!(out, "mode=live access=read-only direction=outbound checksum=unverified names={} endpoints={}",
             options.show_names, options.show_endpoints).map_err(|_| "標準出力への表示に失敗しました")?;
+        let display_policy = options.detect_anomalies.then(|| DnsAnomalyPolicy {
+            allowed_resolvers: options.allowed_resolvers.clone(),
+            ..Default::default()
+        });
         let display = (|| -> io::Result<()> {
             while let Ok(packet) = receiver.recv() {
                 if options.show_names {
@@ -232,6 +251,16 @@ mod live {
                         std::net::SocketAddr::new(packet.source_ip, packet.source_port),
                         std::net::SocketAddr::new(packet.destination_ip, packet.destination_port)
                     )?;
+                }
+                if let Some(policy) = &display_policy {
+                    let verdict = inspect_packet_query(&packet, policy);
+                    if verdict.anomalous {
+                        writeln!(
+                            out,
+                            "anomaly reasons={}",
+                            verdict.format_reasons(options.show_endpoints)
+                        )?;
+                    }
                 }
             }
             Ok(())
@@ -295,6 +324,8 @@ mod live {
                 duration: Duration::from_secs(1),
                 show_names: true,
                 show_endpoints: false,
+                detect_anomalies: false,
+                allowed_resolvers: Vec::new(),
             }
         }
         fn snapshot() -> Interface {
