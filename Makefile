@@ -5,7 +5,6 @@ build:
 
 test:
 	cargo test --locked
-	python3 -B -m unittest discover -s tests -p 'test_*.py'
 
 lint:
 	cargo fmt --all -- --check

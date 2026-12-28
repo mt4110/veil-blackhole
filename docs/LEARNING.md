@@ -16,7 +16,7 @@ mise exec -- rustc --version
 mise tasks
 ```
 
-Rustの版は`rust-toolchain.toml`が唯一の設定元です。miseはプロジェクトのidiomatic-file設定でこれを読みます。Python 3、make、macOS SDK/C compilerはホスト環境を使います。miseだけでSDKを固定する構成ではありません。一般ユーザーで`mise run check`を実行し、準備を確認できます。
+Rustの版は`rust-toolchain.toml`が唯一の設定元です。miseはプロジェクトのidiomatic-file設定でこれを読みます。make、macOS SDK/C compilerはホスト環境を使います。miseだけでSDKを固定する構成ではありません。一般ユーザーで`mise run check`を実行し、準備を確認できます。
 
 ## 1. IPv4とIPv6を比べる
 
@@ -59,15 +59,8 @@ mise exec -- cargo test --locked --test ipv6 extension_fragment_other_transport_
 次はDNS Transaction IDだけを変える実験です。元fixtureを変更せず、Git対象外の`.local/learn`へ新しいファイルを作ります。既存の同名ファイルがあれば上書きせず停止します。
 
 ```sh
-mise exec -- python3 - <<'PY'
-from pathlib import Path
-frame = bytearray.fromhex(Path('tests/fixtures/query-a.hex').read_text())
-frame[42:44] = (7).to_bytes(2, 'big')
-out = Path('.local/learn/query-id-7.hex')
-out.parent.mkdir(parents=True, exist_ok=True)
-with out.open('x') as file:
-    file.write(frame.hex(' ') + '\n')
-PY
+mkdir -p .local/learn
+(set -C; awk '{for(i=1;i<=NF;i++){n++; if(n==43) $i="00"; if(n==44) $i="07"} print}' tests/fixtures/query-a.hex > .local/learn/query-id-7.hex)
 mise exec -- cargo run --locked -- replay --fixture .local/learn/query-id-7.hex --show-names
 ```
 
