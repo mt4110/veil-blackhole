@@ -6,8 +6,11 @@
 
 Veil 多層防御スタックの **L2（データリンク／ローカル DNS 観測層）** としてアーカイブから復帰し、以下の Pure Rust 異常検知機能（ゼロ Python）を備えます。
 
-- `--detect-anomalies`: `replay` / `capture` 双方で、高エントロピラベル／長ラベル・長 FQDN・多ラベル（PTR 除外）・16 進/Base32/8 進疑いによる DNS トンネリング兆候を読み取り専用で検知
+- `--detect-anomalies`: `replay` / `capture` 双方で、高エントロピラベル／長ラベル・長 FQDN・多ラベル（正規 IPv4/IPv6 PTR のみ除外）・16 進/Base32/8 進疑いによる DNS トンネリング兆候を読み取り専用で検知
 - `--allowed-resolver <IP>`: 許可リゾルバ以外の未許可 DNS 宛先への問い合わせを検知（IPv4-mapped IPv6 正規化対応、`--format dns` では Fail-Closed 拒否）
+- `--stateful`（`--window-secs <SECS>`, `--max-domains <N>`）: 有界メモリ O(1) LRU スライディング時間窓により、低アルファベット・短ラベル分割トンネルや超低速周期ビーコンを検知（`replay` / `capture` 双方対応）
+- `--alert-format text|ndjson` / `--alert-uds <SOCKET_PATH>`: 既定でドメイン/IP を秘匿（ハッシュ化）した構造化 NDJSON アラート出力と、所有者検証済みローカル Unix Domain Socket（`veil-proxy --l2-alert-uds` 等）への非ブロッキング転送
+- `--version` / `-V`: バージョンと Git コミット SHA の表示
 
 **設計上の境界：** 観測対象は対応範囲内の平文 DNS です。暗号化通信の復号、全通信の完全捕捉、パケット送信・遮断は行いません。macOS の BPF と Linux の eBPF は別の仕組みです。
 

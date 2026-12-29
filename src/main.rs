@@ -4,31 +4,45 @@ use std::io::{self, Read, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(unix)]
+use veil_blackhole::alert::UdsAlertSink;
+use veil_blackhole::alert::{AlertFormat, AlertRecord};
 use veil_blackhole::anomaly::{DnsAnomalyPolicy, inspect_dns_query, inspect_packet_query};
 use veil_blackhole::bpf::CaptureOptions;
-
 use veil_blackhole::decode::{DLT_EN10MB, decode_frame_checked, decode_frame_offline};
 use veil_blackhole::dns::{DnsQuery, decode_query};
 use veil_blackhole::error::DecodeError;
 use veil_blackhole::fixture::{MAX_HEX_FILE_BYTES, decode_hex};
 use veil_blackhole::records::decode_darwin_records;
+use veil_blackhole::stateful::{StatefulDnsPolicy, StatefulDnsTracker, hash_labels_lowercase};
 
-const HELP: &str = "veil-blackhole — Phase 1 読み取り専用DNSアナライザー
+const VERSION: &str = concat!(
+    "veil-blackhole ",
+    env!("CARGO_PKG_VERSION"),
+    " (commit ",
+    env!("VEIL_GIT_SHA"),
+    ")"
+);
+
+const HELP: &str = "veil-blackhole — 読み取り専用L2 DNSアナライザー・異常検知器
 
 使い方:
+  veil-blackhole --version | -V
   veil-blackhole replay --fixture PATH [--format ethernet|dns|bpf-darwin]
                         [--show-names] [--show-endpoints] [--verify-checksums]
-                        [--detect-anomalies] [--allowed-resolver IP]...
+                        [--detect-anomalies] [--stateful] [--window-secs SECS]
+                        [--max-domains COUNT] [--alert-format text|ndjson]
+                        [--alert-uds PATH] [--allowed-resolver IP]...
   veil-blackhole capture --interface NAME --duration SECONDS
                          [--show-names] [--show-endpoints]
-                         [--detect-anomalies] [--allowed-resolver IP]...
+                         [--detect-anomalies] [--stateful] [--window-secs SECS]
+                         [--max-domains COUNT] [--alert-format text|ndjson]
+                         [--alert-uds PATH] [--allowed-resolver IP]...
 
 fixtureはASCII hexの通常ファイルです（最大1 MiB）。既定formatはethernet。
-既定は集計のみ。名前/IPは明示表示。replayの--verify-checksumsでIP/UDPを検証。
-bpf-darwinはclassic Darwin LE record用です。
-replayはpadding-onlyのIPv6 Hop-by-Hop/Destination Optionsに対応。DNS単体のchecksum検証は不可。
-liveはmacOSのDLT_EN10MB・IPv4/IPv6（拡張ヘッダーなし）・非断片化UDP宛先53番・送信方向に限定。
-liveの検証範囲はdocs/IPV6_VALIDATION.mdを参照。replay/build/testにsudoは不要です。
+既定は集計のみ。名前/IPは明示表示（NDJSONでも既定はハッシュ・秘匿）。
+--statefulは有界LRUスライディング窓で低アルファベット・超低速ビーコン・分割トンネルを検知。
+--alert-udsは所有UIDを検証したローカルUnixソケットへNDJSONアラートを転送。
 送信、遮断、OSネットワーク設定変更、pcap保存は提供しません。";
 
 #[derive(Clone, Copy)]
@@ -45,13 +59,26 @@ struct Replay {
     show_names: bool,
     show_endpoints: bool,
     detect_anomalies: bool,
+    stateful_anomalies: bool,
+    stateful_policy: StatefulDnsPolicy,
+    alert_format: AlertFormat,
+    alert_uds: Option<PathBuf>,
     allowed_resolvers: Vec<IpAddr>,
 }
 
 enum Command {
     Help,
+    Version,
     Replay(Replay),
     Capture(CaptureOptions),
+}
+
+fn parse_alert_format(value: Option<&OsString>) -> Result<AlertFormat, &'static str> {
+    match value.and_then(|s| s.to_str()) {
+        Some("text") => Ok(AlertFormat::Text),
+        Some("ndjson") => Ok(AlertFormat::Ndjson),
+        _ => Err("--alert-formatはtextまたはndjsonを指定してください"),
+    }
 }
 
 fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
@@ -65,12 +92,24 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
             Err("helpには追加引数を指定できません")
         };
     }
+    if command == "--version" || command == "-V" {
+        return if args.len() == 1 {
+            Ok(Command::Version)
+        } else {
+            Err("versionには追加引数を指定できません")
+        };
+    }
     if command == "capture" {
         let mut interface = None;
         let mut duration = None;
         let mut show_names = false;
         let mut show_endpoints = false;
         let mut explicit_detect_anomalies = false;
+        let mut explicit_stateful = false;
+        let mut window_secs: Option<u64> = None;
+        let mut max_domains: Option<usize> = None;
+        let mut alert_format: Option<AlertFormat> = None;
+        let mut alert_uds: Option<PathBuf> = None;
         let mut allowed_resolvers = Vec::new();
         let mut i = 1;
         while i < args.len() {
@@ -87,6 +126,45 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
             if args[i] == "--detect-anomalies" && !explicit_detect_anomalies {
                 explicit_detect_anomalies = true;
                 i += 1;
+                continue;
+            }
+            if args[i] == "--stateful" && !explicit_stateful {
+                explicit_stateful = true;
+                i += 1;
+                continue;
+            }
+            if args[i] == "--window-secs" && window_secs.is_none() {
+                let v: u64 = args
+                    .get(i + 1)
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("--window-secsには10〜3600の整数を指定してください")?;
+                window_secs = Some(v);
+                i += 2;
+                continue;
+            }
+            if args[i] == "--max-domains" && max_domains.is_none() {
+                let v: usize = args
+                    .get(i + 1)
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("--max-domainsには1〜16384の整数を指定してください")?;
+                max_domains = Some(v);
+                i += 2;
+                continue;
+            }
+            if args[i] == "--alert-format" && alert_format.is_none() {
+                alert_format = Some(parse_alert_format(args.get(i + 1))?);
+                i += 2;
+                continue;
+            }
+            if args[i] == "--alert-uds" && alert_uds.is_none() {
+                let value = args.get(i + 1).ok_or("--alert-udsの値がありません")?;
+                if value.is_empty() {
+                    return Err("--alert-udsが空です");
+                }
+                alert_uds = Some(PathBuf::from(value));
+                i += 2;
                 continue;
             }
             if args[i] == "--allowed-resolver" {
@@ -124,7 +202,21 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
         if interface.is_none() || duration.is_none() {
             return Err("captureには--interfaceと--durationが必要です");
         }
-        let detect_anomalies = explicit_detect_anomalies || !allowed_resolvers.is_empty();
+        let stateful_anomalies =
+            explicit_stateful || window_secs.is_some() || max_domains.is_some();
+        let mut stateful_policy = StatefulDnsPolicy::default();
+        if let Some(w) = window_secs {
+            stateful_policy.window_secs = w;
+            stateful_policy.bucket_secs = (w / 30).clamp(1, 30);
+        }
+        if let Some(m) = max_domains {
+            stateful_policy.max_apex_domains = m;
+        }
+        if stateful_anomalies {
+            stateful_policy.validate()?;
+        }
+        let detect_anomalies =
+            explicit_detect_anomalies || stateful_anomalies || !allowed_resolvers.is_empty();
         let options = CaptureOptions {
             interface: interface.expect("checked interface").to_owned(),
             duration: Duration::from_secs(u64::from(duration.expect("checked duration"))),
@@ -132,10 +224,12 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
             show_endpoints,
             detect_anomalies,
             allowed_resolvers,
+            stateful_anomalies,
+            stateful_policy,
+            alert_format: alert_format.unwrap_or(AlertFormat::Text),
+            alert_uds,
         };
-        options
-            .validate()
-            .map_err(|_| "captureのinterfaceまたはdurationが不正です")?;
+        options.validate().map_err(|_| "captureの引数が不正です")?;
         return Ok(Command::Capture(options));
     }
     if command != "replay" {
@@ -147,6 +241,11 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
     let mut show_names = false;
     let mut show_endpoints = false;
     let mut explicit_detect_anomalies = false;
+    let mut explicit_stateful = false;
+    let mut window_secs: Option<u64> = None;
+    let mut max_domains: Option<usize> = None;
+    let mut alert_format: Option<AlertFormat> = None;
+    let mut alert_uds: Option<PathBuf> = None;
     let mut allowed_resolvers = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -162,6 +261,35 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
         } else if args[i] == "--detect-anomalies" && !explicit_detect_anomalies {
             explicit_detect_anomalies = true;
             i += 1;
+        } else if args[i] == "--stateful" && !explicit_stateful {
+            explicit_stateful = true;
+            i += 1;
+        } else if args[i] == "--window-secs" && window_secs.is_none() {
+            let v: u64 = args
+                .get(i + 1)
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse().ok())
+                .ok_or("--window-secsには10〜3600の整数を指定してください")?;
+            window_secs = Some(v);
+            i += 2;
+        } else if args[i] == "--max-domains" && max_domains.is_none() {
+            let v: usize = args
+                .get(i + 1)
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse().ok())
+                .ok_or("--max-domainsには1〜16384の整数を指定してください")?;
+            max_domains = Some(v);
+            i += 2;
+        } else if args[i] == "--alert-format" && alert_format.is_none() {
+            alert_format = Some(parse_alert_format(args.get(i + 1))?);
+            i += 2;
+        } else if args[i] == "--alert-uds" && alert_uds.is_none() {
+            let value = args.get(i + 1).ok_or("--alert-udsの値がありません")?;
+            if value.is_empty() {
+                return Err("--alert-udsが空です");
+            }
+            alert_uds = Some(PathBuf::from(value));
+            i += 2;
         } else if args[i] == "--allowed-resolver" {
             let ip: IpAddr = args
                 .get(i + 1)
@@ -193,7 +321,20 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
     if !allowed_resolvers.is_empty() && matches!(format, Some(Format::Dns)) {
         return Err("DNS単体には宛先IPがなく--allowed-resolverを検証できません");
     }
-    let detect_anomalies = explicit_detect_anomalies || !allowed_resolvers.is_empty();
+    let stateful_anomalies = explicit_stateful || window_secs.is_some() || max_domains.is_some();
+    let mut stateful_policy = StatefulDnsPolicy::default();
+    if let Some(w) = window_secs {
+        stateful_policy.window_secs = w;
+        stateful_policy.bucket_secs = (w / 30).clamp(1, 30);
+    }
+    if let Some(m) = max_domains {
+        stateful_policy.max_apex_domains = m;
+    }
+    if stateful_anomalies {
+        stateful_policy.validate()?;
+    }
+    let detect_anomalies =
+        explicit_detect_anomalies || stateful_anomalies || !allowed_resolvers.is_empty();
     Ok(Command::Replay(Replay {
         path: path.ok_or("--fixtureが必要です")?,
         format: format.unwrap_or(Format::Ethernet),
@@ -201,6 +342,10 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, &'static str> {
         show_names,
         show_endpoints,
         detect_anomalies,
+        stateful_anomalies,
+        stateful_policy,
+        alert_format: alert_format.unwrap_or(AlertFormat::Text),
+        alert_uds,
         allowed_resolvers,
     }))
 }
@@ -228,61 +373,126 @@ fn display_query(out: &mut impl Write, query: &DnsQuery, show: bool) -> io::Resu
     Ok(())
 }
 
+struct ReplayContext<'a> {
+    options: &'a Replay,
+    anomaly_policy: Option<&'a DnsAnomalyPolicy>,
+    stateful_tracker: Option<&'a mut StatefulDnsTracker>,
+    #[cfg(unix)]
+    uds_sink: Option<&'a mut UdsAlertSink>,
+}
+
+fn emit_alert(
+    out: &mut impl Write,
+    ctx: &mut ReplayContext<'_>,
+    alert: &AlertRecord,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(sink) = ctx.uds_sink.as_deref_mut() {
+        let _ = sink.send_alert(alert);
+    }
+    match ctx.options.alert_format {
+        AlertFormat::Text => writeln!(out, "anomaly reasons=[{}]", alert.reasons.join(", ")),
+        AlertFormat::Ndjson => writeln!(out, "{}", alert.to_ndjson_line()),
+    }
+}
+
 fn display_frame(
     out: &mut impl Write,
     frame: &[u8],
-    options: &Replay,
-    anomaly_policy: Option<&DnsAnomalyPolicy>,
+    timestamp_ms: u64,
+    ctx: &mut ReplayContext<'_>,
     counts: &mut Counts,
 ) -> io::Result<()> {
-    let decoded = if options.verify_checksums {
+    let decoded = if ctx.options.verify_checksums {
         decode_frame_checked(DLT_EN10MB, frame)
     } else {
         decode_frame_offline(DLT_EN10MB, frame).map(|packet| (packet, None))
     };
     match decoded {
         Ok((packet, checksum)) => {
-            if let Some(checksum) = checksum {
-                writeln!(
-                    out,
-                    "checksum ipv4_header={} udp={}",
-                    checksum.ipv4_header, checksum.udp
-                )?;
-            }
-            counts.queries += 1;
-            display_query(out, &packet.dns, options.show_names)?;
-            if options.show_endpoints {
-                writeln!(
-                    out,
-                    "endpoint {} -> {}",
-                    std::net::SocketAddr::new(packet.source_ip, packet.source_port),
-                    std::net::SocketAddr::new(packet.destination_ip, packet.destination_port)
-                )?;
-            }
-            if let Some(policy) = anomaly_policy {
-                let verdict = inspect_packet_query(&packet, policy);
-                if verdict.anomalous {
-                    counts.anomalies += 1;
+            if ctx.options.alert_format == AlertFormat::Text {
+                if let Some(checksum) = checksum {
                     writeln!(
                         out,
-                        "anomaly reasons={}",
-                        verdict.format_reasons(options.show_endpoints)
+                        "checksum ipv4_header={} udp={}",
+                        checksum.ipv4_header, checksum.udp
+                    )?;
+                }
+                display_query(out, &packet.dns, ctx.options.show_names)?;
+                if ctx.options.show_endpoints {
+                    writeln!(
+                        out,
+                        "endpoint {} -> {}",
+                        std::net::SocketAddr::new(packet.source_ip, packet.source_port),
+                        std::net::SocketAddr::new(packet.destination_ip, packet.destination_port)
                     )?;
                 }
             }
+            counts.queries += 1;
+
+            let mut reasons = Vec::new();
+            if let Some(policy) = ctx.anomaly_policy {
+                let verdict = inspect_packet_query(&packet, policy);
+                for r in verdict.reasons {
+                    reasons.push(r.format_display(ctx.options.show_endpoints));
+                }
+            }
+            let (domain_hash, apex_hash, unique_subdomains, subdomain_bytes, window_queries) =
+                if let Some(tracker) = ctx.stateful_tracker.as_deref_mut() {
+                    let obs = tracker.observe(&packet.dns, timestamp_ms);
+                    for r in obs.reasons {
+                        reasons.push(r.format_display());
+                    }
+                    (
+                        obs.domain_hash,
+                        obs.apex_hash,
+                        obs.unique_subdomains,
+                        obs.subdomain_bytes,
+                        obs.window_queries,
+                    )
+                } else {
+                    let h = hash_labels_lowercase(&packet.dns.labels);
+                    (h, h, 0, 0, 0)
+                };
+
+            if !reasons.is_empty() {
+                counts.anomalies += 1;
+                let alert = AlertRecord {
+                    timestamp_ms,
+                    mode: "offline",
+                    domain_hash,
+                    apex_hash,
+                    domain: ctx.options.show_names.then(|| packet.dns.escaped_name()),
+                    source_ip: ctx.options.show_endpoints.then_some(packet.source_ip),
+                    destination_ip: ctx.options.show_endpoints.then_some(packet.destination_ip),
+                    reasons,
+                    unique_subdomains,
+                    subdomain_bytes,
+                    window_queries,
+                };
+                emit_alert(out, ctx, &alert)?;
+            }
         }
-        Err(error) => record_error(out, error, counts)?,
+        Err(error) => record_error(out, error, ctx.options.alert_format, counts)?,
     }
     Ok(())
 }
 
-fn record_error(out: &mut impl Write, error: DecodeError, counts: &mut Counts) -> io::Result<()> {
+fn record_error(
+    out: &mut impl Write,
+    error: DecodeError,
+    format: AlertFormat,
+    counts: &mut Counts,
+) -> io::Result<()> {
     match error {
         DecodeError::Unsupported(_) => counts.unsupported += 1,
         DecodeError::TruncatedCapture => counts.truncated += 1,
         _ => counts.malformed += 1,
     }
-    writeln!(out, "{error}")
+    if format == AlertFormat::Text {
+        writeln!(out, "{error}")?;
+    }
+    Ok(())
 }
 
 // Called after the path preflight; the path can change before this open.
@@ -308,6 +518,11 @@ fn open_prechecked_fixture(path: &std::path::Path) -> Result<File, &'static str>
 }
 
 fn replay(options: &Replay, out: &mut impl Write) -> Result<i32, &'static str> {
+    #[cfg(unix)]
+    let mut uds_sink = match &options.alert_uds {
+        Some(path) => Some(UdsAlertSink::new(path.clone())?),
+        None => None,
+    };
     // Do not deliberately open directories, devices, symlinks, or FIFO inputs.
     let metadata =
         std::fs::symlink_metadata(&options.path).map_err(|_| "fixtureの情報を取得できません")?;
@@ -328,76 +543,159 @@ fn replay(options: &Replay, out: &mut impl Write) -> Result<i32, &'static str> {
         allowed_resolvers: options.allowed_resolvers.clone(),
         ..Default::default()
     });
-    let mut render = || -> io::Result<()> {
-        writeln!(
-            out,
-            "mode=offline checksum={} direction=unverified",
-            if options.verify_checksums {
-                "verification-enabled"
-            } else {
-                "unverified"
-            }
-        )?;
-        match options.format {
-            Format::Ethernet => {
-                display_frame(out, &bytes, options, anomaly_policy.as_ref(), &mut counts)?
-            }
-            Format::Dns => match decode_query(&bytes) {
-                Ok(query) => {
-                    counts.queries += 1;
-                    display_query(out, &query, options.show_names)?;
-                    if let Some(policy) = &anomaly_policy {
-                        let verdict = inspect_dns_query(&query, policy);
-                        if verdict.anomalous {
-                            counts.anomalies += 1;
-                            writeln!(
-                                out,
-                                "anomaly reasons={}",
-                                verdict.format_reasons(options.show_endpoints)
-                            )?;
-                        }
-                    }
-                }
-                Err(error) => record_error(out, error, &mut counts)?,
-            },
-            Format::BpfDarwin => match decode_darwin_records(&bytes) {
-                Ok(records) => {
-                    for record in records {
-                        if record.truncated {
-                            record_error(out, DecodeError::TruncatedCapture, &mut counts)?;
-                        } else {
-                            display_frame(
-                                out,
-                                record.frame,
-                                options,
-                                anomaly_policy.as_ref(),
-                                &mut counts,
-                            )?;
-                        }
-                    }
-                }
-                Err(error) => record_error(out, error, &mut counts)?,
-            },
-        }
-        if options.detect_anomalies {
-            writeln!(
-                out,
-                "queries={} anomalies={} unsupported={} malformed={} truncated={}",
-                counts.queries,
-                counts.anomalies,
-                counts.unsupported,
-                counts.malformed,
-                counts.truncated
-            )
-        } else {
-            writeln!(
-                out,
-                "queries={} unsupported={} malformed={} truncated={}",
-                counts.queries, counts.unsupported, counts.malformed, counts.truncated
-            )
-        }
+    let mut stateful_tracker = if options.stateful_anomalies {
+        Some(StatefulDnsTracker::new(options.stateful_policy.clone())?)
+    } else {
+        None
     };
-    if let Err(error) = render() {
+    let render_res = {
+        let mut ctx = ReplayContext {
+            options,
+            anomaly_policy: anomaly_policy.as_ref(),
+            stateful_tracker: stateful_tracker.as_mut(),
+            #[cfg(unix)]
+            uds_sink: uds_sink.as_mut(),
+        };
+        let mut render = || -> io::Result<()> {
+            if ctx.options.alert_format == AlertFormat::Text {
+                writeln!(
+                    out,
+                    "mode=offline checksum={} direction=unverified",
+                    if ctx.options.verify_checksums {
+                        "verification-enabled"
+                    } else {
+                        "unverified"
+                    }
+                )?;
+            }
+            match ctx.options.format {
+                Format::Ethernet => display_frame(out, &bytes, 0, &mut ctx, &mut counts)?,
+                Format::Dns => match decode_query(&bytes) {
+                    Ok(query) => {
+                        counts.queries += 1;
+                        if ctx.options.alert_format == AlertFormat::Text {
+                            display_query(out, &query, ctx.options.show_names)?;
+                        }
+                        let mut reasons = Vec::new();
+                        if let Some(policy) = ctx.anomaly_policy {
+                            let verdict = inspect_dns_query(&query, policy);
+                            for r in verdict.reasons {
+                                reasons.push(r.format_display(ctx.options.show_endpoints));
+                            }
+                        }
+                        let (
+                            domain_hash,
+                            apex_hash,
+                            unique_subdomains,
+                            subdomain_bytes,
+                            window_queries,
+                        ) = if let Some(tracker) = ctx.stateful_tracker.as_deref_mut() {
+                            let obs = tracker.observe(&query, 0);
+                            for r in obs.reasons {
+                                reasons.push(r.format_display());
+                            }
+                            (
+                                obs.domain_hash,
+                                obs.apex_hash,
+                                obs.unique_subdomains,
+                                obs.subdomain_bytes,
+                                obs.window_queries,
+                            )
+                        } else {
+                            let h = hash_labels_lowercase(&query.labels);
+                            (h, h, 0, 0, 0)
+                        };
+                        if !reasons.is_empty() {
+                            counts.anomalies += 1;
+                            let alert = AlertRecord {
+                                timestamp_ms: 0,
+                                mode: "offline",
+                                domain_hash,
+                                apex_hash,
+                                domain: ctx.options.show_names.then(|| query.escaped_name()),
+                                source_ip: None,
+                                destination_ip: None,
+                                reasons,
+                                unique_subdomains,
+                                subdomain_bytes,
+                                window_queries,
+                            };
+                            emit_alert(out, &mut ctx, &alert)?;
+                        }
+                    }
+                    Err(error) => record_error(out, error, ctx.options.alert_format, &mut counts)?,
+                },
+                Format::BpfDarwin => match decode_darwin_records(&bytes) {
+                    Ok(records) => {
+                        for record in records {
+                            if record.truncated {
+                                record_error(
+                                    out,
+                                    DecodeError::TruncatedCapture,
+                                    ctx.options.alert_format,
+                                    &mut counts,
+                                )?;
+                            } else {
+                                let ts_ms = if record.seconds >= 0 && record.microseconds >= 0 {
+                                    (record.seconds as u64)
+                                        .saturating_mul(1_000)
+                                        .saturating_add((record.microseconds as u64) / 1_000)
+                                } else {
+                                    0
+                                };
+                                display_frame(out, record.frame, ts_ms, &mut ctx, &mut counts)?;
+                            }
+                        }
+                    }
+                    Err(error) => record_error(out, error, ctx.options.alert_format, &mut counts)?,
+                },
+            }
+            Ok(())
+        };
+        render()
+    };
+    #[cfg(unix)]
+    let uds_stats = uds_sink.map(UdsAlertSink::finish);
+    #[cfg(not(unix))]
+    let uds_stats: Option<(u64, u64)> = None;
+
+    let summary_res = render_res.and_then(|()| {
+        if options.alert_format == AlertFormat::Text {
+            if let Some((uds_sent, uds_dropped)) = uds_stats
+                && options.detect_anomalies
+            {
+                writeln!(
+                    out,
+                    "queries={} anomalies={} uds_sent={} uds_dropped={} unsupported={} malformed={} truncated={}",
+                    counts.queries,
+                    counts.anomalies,
+                    uds_sent,
+                    uds_dropped,
+                    counts.unsupported,
+                    counts.malformed,
+                    counts.truncated
+                )?;
+            } else if options.detect_anomalies {
+                writeln!(
+                    out,
+                    "queries={} anomalies={} unsupported={} malformed={} truncated={}",
+                    counts.queries,
+                    counts.anomalies,
+                    counts.unsupported,
+                    counts.malformed,
+                    counts.truncated
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "queries={} unsupported={} malformed={} truncated={}",
+                    counts.queries, counts.unsupported, counts.malformed, counts.truncated
+                )?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(error) = summary_res {
         return if error.kind() == io::ErrorKind::BrokenPipe {
             Ok(0)
         } else {
@@ -421,12 +719,36 @@ fn main() {
             let _ = writeln!(io::stdout().lock(), "{HELP}");
             0
         }
+        Ok(Command::Version) => {
+            let _ = writeln!(io::stdout().lock(), "{VERSION}");
+            0
+        }
         Ok(Command::Capture(options)) => {
             let detect_anomalies = options.detect_anomalies;
+            let alert_format = options.alert_format;
+            let has_uds = options.alert_uds.is_some();
             let mut out = io::stdout().lock();
             match veil_blackhole::bpf::capture(options, &mut out) {
                 Ok(counts) => {
-                    let result = if detect_anomalies {
+                    let result = if alert_format == AlertFormat::Ndjson {
+                        Ok(())
+                    } else if detect_anomalies && has_uds {
+                        writeln!(
+                            out,
+                            "queries={} anomalies={} uds_sent={} uds_dropped={} unsupported={} malformed={} truncated={} display_dropped={} kernel_received={} kernel_dropped={} interrupted={}",
+                            counts.queries,
+                            counts.anomalies,
+                            counts.uds_alerts_sent,
+                            counts.uds_alerts_dropped,
+                            counts.unsupported,
+                            counts.malformed,
+                            counts.truncated,
+                            counts.display_dropped,
+                            counts.kernel_received,
+                            counts.kernel_dropped,
+                            counts.interrupted
+                        )
+                    } else if detect_anomalies {
                         writeln!(
                             out,
                             "queries={} anomalies={} unsupported={} malformed={} truncated={} display_dropped={} kernel_received={} kernel_dropped={} interrupted={}",
