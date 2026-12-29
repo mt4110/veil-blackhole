@@ -207,8 +207,8 @@ fn decode_udp(udp: &[u8]) -> Result<DnsQuery, DecodeError> {
 }
 
 // Limits bound both header traversal and TLV parsing. Not protocol maxima.
-const MAX_EXTENSION_HEADERS: usize = 8;
-const MAX_EXTENSION_BYTES: usize = 2048;
+pub(crate) const MAX_EXTENSION_HEADERS: usize = 8;
+pub(crate) const MAX_EXTENSION_BYTES: usize = 2048;
 
 fn ipv6_udp(ip: &[u8], extensions: bool) -> Result<&[u8], DecodeError> {
     if ip.len() < 40 {
@@ -306,35 +306,35 @@ fn decode_ipv6(frame: &[u8], extensions: bool) -> Result<PacketQuery, DecodeErro
     })
 }
 
-/// Bounds-checked pure-Rust TLS ClientHello SNI extractor (returns `None` on non-TLS or
-/// malformed payloads without panicking).
-fn extract_tls_sni(payload: &[u8]) -> Option<String> {
+/// Bounds-checked pure-Rust TLS ClientHello SNI slice extractor (returns `None` on non-TLS or
+/// malformed payloads without panicking or allocating).
+pub(crate) fn extract_tls_sni_bytes(payload: &[u8]) -> Option<&[u8]> {
     // TLS record header (5B): ContentType=22 (Handshake), Version 3.x, length
     if payload.len() < 5 + 4 || payload[0] != 22 || payload[1] != 3 {
         return None;
     }
     let rec_len = usize::from(be16(payload, 3));
-    let hs = payload.get(5..5 + rec_len)?;
+    let hs = payload.get(5..5usize.checked_add(rec_len)?)?;
     // HandshakeType=1 (ClientHello), 3-byte length
     if hs.len() < 4 + 34 || hs[0] != 1 {
         return None;
     }
     let hs_len = (usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]);
-    let body = hs.get(4..4 + hs_len)?;
+    let body = hs.get(4..4usize.checked_add(hs_len)?)?;
     if body.len() < 35 {
         return None;
     }
     let mut pos = 34; // client_version (2) + random (32)
     let sid_len = usize::from(*body.get(pos)?);
     pos = pos.checked_add(1)?.checked_add(sid_len)?;
-    if pos + 2 > body.len() {
+    if pos.checked_add(2)? > body.len() {
         return None;
     }
     let cs_len = usize::from(be16(body, pos));
     pos = pos.checked_add(2)?.checked_add(cs_len)?;
     let comp_len = usize::from(*body.get(pos)?);
     pos = pos.checked_add(1)?.checked_add(comp_len)?;
-    if pos + 2 > body.len() {
+    if pos.checked_add(2)? > body.len() {
         return None;
     }
     let ext_total = usize::from(be16(body, pos));
@@ -356,26 +356,29 @@ fn extract_tls_sni(payload: &[u8]) -> Option<String> {
                 return None;
             }
             let list_len = usize::from(be16(ext, 0));
-            if 2 + list_len > ext.len() {
+            let list_end = 2usize.checked_add(list_len)?;
+            if list_end > ext.len() {
                 return None;
             }
             let mut epos = 2;
-            while epos + 3 <= 2 + list_len {
+            while epos + 3 <= list_end {
                 let name_type = ext[epos];
                 let name_len = usize::from(be16(ext, epos + 1));
                 epos += 3;
-                if epos + name_len > 2 + list_len {
+                if epos.checked_add(name_len)? > list_end {
                     return None;
                 }
                 if name_type == 0 && name_len > 0 && name_len <= 255 {
                     let raw = &ext[epos..epos + name_len];
-                    if raw
-                        .iter()
-                        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-                    {
-                        return std::str::from_utf8(raw).ok().map(str::to_owned);
+                    let mut i = 0;
+                    while i < raw.len() {
+                        let b = raw[i];
+                        if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+                            return None;
+                        }
+                        i += 1;
                     }
-                    return None;
+                    return Some(raw);
                 }
                 epos += name_len;
             }
@@ -386,10 +389,46 @@ fn extract_tls_sni(payload: &[u8]) -> Option<String> {
     None
 }
 
+/// Bounds-checked pure-Rust TLS ClientHello SNI extractor (returns `None` on non-TLS or
+/// malformed payloads without panicking).
+pub(crate) fn extract_tls_sni(payload: &[u8]) -> Option<String> {
+    let raw = extract_tls_sni_bytes(payload)?;
+    std::str::from_utf8(raw).ok().map(str::to_owned)
+}
+
+/// UDP port & direction routing classification for `decode_frame_extended`.
+/// Checks encrypted DNS transport ports (`853` DoQ/DoT, `443` DoH3/QUIC) strictly BEFORE
+/// `source_port == 53` so spoofed `sport = 53` traffic cannot bypass DoH3/DoQ detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UdpRoute {
+    DoqOrDoh3,
+    DnsQueryOnly,
+    DnsResponseOnly,
+    DnsBidirectional,
+    Unsupported,
+}
+
+pub(crate) const fn classify_udp_port_direction(
+    source_port: u16,
+    destination_port: u16,
+) -> UdpRoute {
+    if destination_port == DOT_PORT || destination_port == DOH_HTTPS_PORT {
+        UdpRoute::DoqOrDoh3
+    } else if destination_port == 53 && source_port != 53 {
+        UdpRoute::DnsQueryOnly
+    } else if source_port == 53 && destination_port != 53 {
+        UdpRoute::DnsResponseOnly
+    } else if destination_port == 53 && source_port == 53 {
+        UdpRoute::DnsBidirectional
+    } else {
+        UdpRoute::Unsupported
+    }
+}
+
 /// Walk bounded IPv6 extension headers (Hop-by-Hop `0`, Routing `43`, Fragment `44`,
 /// Destination Options `60`) for `decode_frame_extended` so extension headers cannot
 /// bypass DoH/DoT/DNS response observation.
-fn ipv6_transport_extended(ip: &[u8]) -> Result<(u8, &[u8]), DecodeError> {
+pub(crate) fn ipv6_transport_extended(ip: &[u8]) -> Result<(u8, &[u8]), DecodeError> {
     if ip.len() < 40 {
         return Err(DecodeError::Malformed("short IPv6 header"));
     }
@@ -518,39 +557,40 @@ pub fn decode_frame_extended(dlt: u32, frame: &[u8]) -> Result<DecodedPacket, De
             }
             let source_port = be16(transport, 0);
             let destination_port = be16(transport, 2);
-            if destination_port == DOT_PORT || destination_port == DOH_HTTPS_PORT {
-                Ok(DecodedPacket::TransportFlow(EndpointFlow {
+            match classify_udp_port_direction(source_port, destination_port) {
+                UdpRoute::DoqOrDoh3 => Ok(DecodedPacket::TransportFlow(EndpointFlow {
                     source_ip,
                     destination_ip,
                     source_port,
                     destination_port,
                     protocol: TransportProtocol::Udp,
                     server_name: None,
-                }))
-            } else if destination_port == 53 && source_port != 53 {
-                let dns = decode_query(&transport[8..length])?;
-                Ok(DecodedPacket::DnsQuery(PacketQuery {
-                    source_mac,
-                    destination_mac,
-                    source_ip,
-                    destination_ip,
-                    source_port,
-                    destination_port,
-                    dns,
-                }))
-            } else if source_port == 53 && destination_port != 53 {
-                let response = decode_response(&transport[8..length])?;
-                Ok(DecodedPacket::DnsResponse(PacketResponse {
-                    source_mac,
-                    destination_mac,
-                    source_ip,
-                    destination_ip,
-                    source_port,
-                    destination_port,
-                    response,
-                }))
-            } else if destination_port == 53 && source_port == 53 {
-                match decode_message(&transport[8..length])? {
+                })),
+                UdpRoute::DnsQueryOnly => {
+                    let dns = decode_query(&transport[8..length])?;
+                    Ok(DecodedPacket::DnsQuery(PacketQuery {
+                        source_mac,
+                        destination_mac,
+                        source_ip,
+                        destination_ip,
+                        source_port,
+                        destination_port,
+                        dns,
+                    }))
+                }
+                UdpRoute::DnsResponseOnly => {
+                    let response = decode_response(&transport[8..length])?;
+                    Ok(DecodedPacket::DnsResponse(PacketResponse {
+                        source_mac,
+                        destination_mac,
+                        source_ip,
+                        destination_ip,
+                        source_port,
+                        destination_port,
+                        response,
+                    }))
+                }
+                UdpRoute::DnsBidirectional => match decode_message(&transport[8..length])? {
                     DnsMessage::Query(dns) => Ok(DecodedPacket::DnsQuery(PacketQuery {
                         source_mac,
                         destination_mac,
@@ -571,9 +611,10 @@ pub fn decode_frame_extended(dlt: u32, frame: &[u8]) -> Result<DecodedPacket, De
                             response,
                         }))
                     }
+                },
+                UdpRoute::Unsupported => {
+                    Err(DecodeError::Unsupported("UDP port is not DNS/DoT/DoH"))
                 }
-            } else {
-                Err(DecodeError::Unsupported("UDP port is not DNS/DoT/DoH"))
             }
         }
         6 => {
