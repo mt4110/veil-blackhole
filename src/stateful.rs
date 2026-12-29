@@ -258,6 +258,16 @@ fn extract_apex_and_subdomain(query: &DnsQuery) -> Option<(String, u64, u64)> {
     while labels.last().is_some_and(Vec::is_empty) {
         labels = &labels[..labels.len() - 1];
     }
+    // Explicitly track 2-label `*.local` mDNS queries under the `local` apex so `<payload>.local`
+    // covert channels are subject to unique-subdomain / byte-budget / beacon detection while
+    // repeated benign hostnames (`macbook.local`) remain 0 FP (`R2A-05`).
+    if labels.len() == 2 && labels[1].eq_ignore_ascii_case(b"local") {
+        return Some((
+            "local".to_owned(),
+            hash_labels_lowercase(&labels[..1]),
+            labels[0].len() as u64,
+        ));
+    }
     if labels.len() < 3 {
         return None;
     }
@@ -1408,6 +1418,44 @@ mod tests {
         assert!(
             caught_mdns_tcp,
             "arbitrary <payload>._tcp.local tunnel must never be invisible to stateful tracking"
+        );
+    }
+
+    #[test]
+    fn r2a_05_catches_two_label_local_mdns_tunnel_with_zero_fp_on_benign_local_hosts() {
+        // Repeated benign 2-label `.local` hostnames -> 0 FP
+        let mut benign_tracker = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+        let mut ts = 4_000_000u64;
+        for i in 0..40u64 {
+            let host = match i % 3 {
+                0 => "macbook.local",
+                1 => "homepod-livingroom.local",
+                _ => "nas.local",
+            };
+            ts += 1_500 + (i % 5) * 310;
+            let obs = benign_tracker.observe(&make_query(host), ts);
+            assert!(
+                !obs.anomalous,
+                "unexpected FP on benign 2-label .local host {host}: {:?}",
+                obs.reasons
+            );
+        }
+
+        // 2-label `<17B-base32>.local` covert mDNS tunnel -> 100% caught
+        let mut tunnel_tracker = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+        let mut caught_local_tunnel = false;
+        for i in 0..26u64 {
+            let label = format!("mzxw6ytboi2dq{:04}", i);
+            assert_eq!(label.len(), 17);
+            let q = make_query(&format!("{label}.local"));
+            let obs = tunnel_tracker.observe(&q, 5_000_000 + i * 100);
+            if obs.anomalous {
+                caught_local_tunnel = true;
+            }
+        }
+        assert!(
+            caught_local_tunnel,
+            "2-label <17B-base32>.local mDNS tunnel must be caught under the local apex"
         );
     }
 }
