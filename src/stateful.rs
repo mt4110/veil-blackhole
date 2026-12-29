@@ -206,18 +206,21 @@ fn is_two_label_public_suffix(second_last: &[u8], last: &[u8]) -> bool {
             | (b"com" | b"net" | b"org", b"sg")
             | (b"co" | b"org" | b"ac", b"nz")
             | (b"co" | b"org" | b"ac", b"in")
-            | (b"_tcp" | b"_udp", b"local")
     )
 }
 
 fn effective_apex_label_count(labels: &[Vec<u8>]) -> usize {
     let n = labels.len();
-    if n >= 4
+    // Aggregate all Kubernetes service queries (`<svc>.svc.cluster.local`,
+    // `<svc>.<ns>.svc.cluster.local`, SRV records) at the 3-label `svc.cluster.local` apex so
+    // 4-label `<payload>.svc.cluster.local` is never skipped and `<payload>.<rand>.svc.cluster.local`
+    // can never evade budgets by sharding across arbitrary 4-label namespace apexes (R1-04).
+    if n >= 3
         && labels[n - 3].eq_ignore_ascii_case(b"svc")
         && labels[n - 2].eq_ignore_ascii_case(b"cluster")
         && labels[n - 1].eq_ignore_ascii_case(b"local")
     {
-        return 4;
+        return 3;
     }
     if n >= 4
         && (labels[n - 3].eq_ignore_ascii_case(b"elb") || labels[n - 3].eq_ignore_ascii_case(b"s3"))
@@ -225,6 +228,21 @@ fn effective_apex_label_count(labels: &[Vec<u8>]) -> usize {
         && labels[n - 1].eq_ignore_ascii_case(b"com")
     {
         return 3;
+    }
+    // For mDNS/DNS-SD `*._tcp.local` and `*._udp.local`, only elevate apex count to 3 when the
+    // 3rd-from-last service label is a known RFC underscore attribute (`_airdrop._tcp.local`,
+    // `_adisk._tcp.local`, `_hap._tcp.local`, etc.); arbitrary `<payload>._tcp.local` stays at
+    // 2-label apex (`_tcp.local` / `_udp.local`) so covert mDNS payloads are always tracked (R1-04).
+    if n >= 3
+        && (labels[n - 2].eq_ignore_ascii_case(b"_tcp")
+            || labels[n - 2].eq_ignore_ascii_case(b"_udp"))
+        && labels[n - 1].eq_ignore_ascii_case(b"local")
+    {
+        return if crate::anomaly::is_known_rfc_underscore_label(&labels[n - 3]) {
+            3
+        } else {
+            2
+        };
     }
     if is_two_label_public_suffix(&labels[n - 2], &labels[n - 1]) {
         3
@@ -1345,5 +1363,51 @@ mod tests {
         assert_eq!(tracker.tracked_sources(), 64);
         assert_eq!(tracker.slot_capacity_used(), 64);
         assert_eq!(tracker.eviction_count(), 10_000 - 64);
+    }
+
+    #[test]
+    fn r1_04_catches_4label_and_sharded_k8s_svc_cluster_local_and_arbitrary_mdns_tcp_local() {
+        let mut k8s_4label = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+        let mut caught_4label = false;
+        for i in 0..25u64 {
+            let q = make_query(&format!("payload{i:04}chunk{i:04}.svc.cluster.local"));
+            let obs = k8s_4label.observe(&q, 1_000_000 + i * 100);
+            if obs.anomalous {
+                caught_4label = true;
+            }
+        }
+        assert!(
+            caught_4label,
+            "4-label <payload>.svc.cluster.local tunnel must be caught at svc.cluster.local apex"
+        );
+
+        let mut k8s_sharded = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+        let mut caught_sharded = false;
+        for i in 0..25u64 {
+            let q = make_query(&format!("chunk{i:04}.ns{i:04}.svc.cluster.local"));
+            let obs = k8s_sharded.observe(&q, 2_000_000 + i * 100);
+            if obs.anomalous {
+                caught_sharded = true;
+            }
+        }
+        assert!(
+            caught_sharded,
+            "namespace-sharded <payload>.<rand>.svc.cluster.local tunnel must aggregate at svc.cluster.local"
+        );
+        assert_eq!(k8s_sharded.tracked_domains(), 1);
+
+        let mut mdns_tracker = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+        let mut caught_mdns_tcp = false;
+        for i in 0..25u64 {
+            let q = make_query(&format!("exfil{i:04}chunk{i:04}._tcp.local"));
+            let obs = mdns_tracker.observe(&q, 3_000_000 + i * 100);
+            if obs.anomalous {
+                caught_mdns_tcp = true;
+            }
+        }
+        assert!(
+            caught_mdns_tcp,
+            "arbitrary <payload>._tcp.local tunnel must never be invisible to stateful tracking"
+        );
     }
 }

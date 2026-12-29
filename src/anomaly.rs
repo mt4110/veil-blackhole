@@ -492,7 +492,7 @@ fn is_canonical_uuid_label(label: &[u8]) -> bool {
     })
 }
 
-fn is_known_rfc_underscore_label(label: &[u8]) -> bool {
+pub(crate) fn is_known_rfc_underscore_label(label: &[u8]) -> bool {
     KNOWN_RFC_UNDERSCORE_LABELS
         .iter()
         .any(|known| label.eq_ignore_ascii_case(known))
@@ -670,12 +670,10 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
     };
     if !is_ptr && labels.len() > apex_suffix_len {
         let sub_labels = &labels[..labels.len() - apex_suffix_len];
+        let trimmed_sub_labels = &sub_labels[leading_rfc_attrs.min(sub_labels.len())..];
         let mut concat = Vec::new();
         let mut stripped_concat = Vec::new();
-        for l in sub_labels {
-            if is_known_rfc_underscore_label(l) {
-                continue;
-            }
+        for l in trimmed_sub_labels {
             if !is_hyphenated_word_label(l) {
                 concat.extend_from_slice(l);
             }

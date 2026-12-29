@@ -522,6 +522,9 @@ fn lv64_attack_positive_controls_preserve_100_percent_detection() {
         "mzxw6ytboi2dqnzqg.e3tknrwgy4dsnjxge.4tgnjxgq2dmnzwg43.ex.co",
         "_mzxw6ytboi2dqnzqg._e3tknrwgy4dsnjxge._4tgnjxgq2dmnz.ex.co",
         "mzxw6ytboi2dqnzqg.e3tknrwgy4dsnjxge.4tgnjxgq2dmnz.svc.cluster.local",
+        // R1-04: Interior allowlisted underscore-label stuffing must NOT evade aggregate entropy
+        "mzxw6ytbo._tcp.i2dqnzqge._udp.3tknrwgy4.ex.co",
+        "_tcp.mzxw6ytbo._tcp.i2dqnzqge._udp.3tknrwgy4.ex.co",
     ] {
         let pkt = make_packet_query(client, resolver, 53, exfil_domain, 1);
         let verdict = inspect_packet_query(&pkt, &policy);
@@ -610,6 +613,53 @@ fn lv64_attack_positive_controls_preserve_100_percent_detection() {
     assert!(
         k8s_tunnel_caught,
         "intra-namespace svc.cluster.local tunnel must be detected"
+    );
+
+    // R1-04: 4-label `<payload>.svc.cluster.local` AND sharded `<payload>.<rand>.svc.cluster.local`
+    // AND mDNS `<payload>._tcp.local` low-alphabet / byte-budget exfiltration MUST be caught.
+    let mut k8s_4label_tracker = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+    let mut k8s_4label_caught = false;
+    for i in 0..25u64 {
+        let pkt = make_packet_query(
+            client,
+            resolver,
+            53,
+            &format!("exfil{i:04}data{i:04}part{i:04}.svc.cluster.local"),
+            1,
+        );
+        if k8s_4label_tracker
+            .observe(&pkt.dns, 2_200_000 + i * 120)
+            .anomalous
+        {
+            k8s_4label_caught = true;
+        }
+    }
+    assert!(
+        k8s_4label_caught,
+        "4-label <payload>.svc.cluster.local stateful exfiltration must be caught"
+    );
+
+    let mut mdns_tunnel_tracker = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+    let mut mdns_tcp_local_caught = false;
+    let mdns_dst = IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251));
+    for i in 0..25u64 {
+        let pkt = make_packet_query(
+            client,
+            mdns_dst,
+            MDNS_PORT,
+            &format!("exfil{i:04}data{i:04}part{i:04}._tcp.local"),
+            16,
+        );
+        if mdns_tunnel_tracker
+            .observe(&pkt.dns, 2_300_000 + i * 120)
+            .anomalous
+        {
+            mdns_tcp_local_caught = true;
+        }
+    }
+    assert!(
+        mdns_tcp_local_caught,
+        "<payload>._tcp.local over mDNS must be caught by stateful byte-budget/unique-subdomain tracking"
     );
 
     // 4. Periodic C2 beacon -> 100% detected
