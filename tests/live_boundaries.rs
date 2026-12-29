@@ -214,6 +214,10 @@ fn capture_options_are_validated_without_os_access() {
         show_endpoints: false,
         detect_anomalies: false,
         allowed_resolvers: Vec::new(),
+        stateful_anomalies: false,
+        stateful_policy: veil_blackhole::stateful::StatefulDnsPolicy::default(),
+        alert_format: veil_blackhole::alert::AlertFormat::Text,
+        alert_uds: None,
     };
     assert!(options.validate().is_ok());
     for name in ["", "bad/name", "en0\0", "0123456789012345", "名前"] {

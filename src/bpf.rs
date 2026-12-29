@@ -1,5 +1,8 @@
 //! Read-only live capture. Parsing starts only after verified privilege reduction.
+use crate::alert::AlertFormat;
+use crate::stateful::StatefulDnsPolicy;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -10,6 +13,10 @@ pub struct CaptureOptions {
     pub show_endpoints: bool,
     pub detect_anomalies: bool,
     pub allowed_resolvers: Vec<IpAddr>,
+    pub stateful_anomalies: bool,
+    pub stateful_policy: StatefulDnsPolicy,
+    pub alert_format: AlertFormat,
+    pub alert_uds: Option<PathBuf>,
 }
 
 impl CaptureOptions {
@@ -26,6 +33,13 @@ impl CaptureOptions {
         if self.duration < Duration::from_secs(1) || self.duration > Duration::from_secs(3600) {
             return Err("durationは1〜3600秒です".into());
         }
+        if self.stateful_anomalies {
+            self.stateful_policy.validate().map_err(|e| e.to_owned())?;
+        }
+        #[cfg(unix)]
+        if let Some(uds) = &self.alert_uds {
+            crate::alert::validate_uds_path(uds).map_err(|e| e.to_owned())?;
+        }
         Ok(())
     }
 }
@@ -38,6 +52,8 @@ pub struct CaptureCounts {
     pub malformed: u64,
     pub truncated: u64,
     pub display_dropped: u64,
+    pub uds_alerts_sent: u64,
+    pub uds_alerts_dropped: u64,
     pub kernel_received: u32,
     pub kernel_dropped: u32,
     pub interrupted: bool,
@@ -47,6 +63,7 @@ pub struct CaptureCounts {
 mod live {
     use super::*;
     use crate::{
+        alert::{AlertFormat, AlertRecord, UdsAlertSink},
         anomaly::{DnsAnomalyPolicy, inspect_packet_query},
         decode::{DLT_EN10MB, PacketQuery, decode_frame},
         error::DecodeError,
@@ -54,6 +71,7 @@ mod live {
         platform::{self, Credentials, Device, Interface, Signals},
         privilege::drop_privileges,
         records::decode_darwin_records,
+        stateful::{StatefulDnsTracker, hash_labels_lowercase},
     };
     use std::io::{self, Write};
     use std::sync::{
@@ -62,7 +80,25 @@ mod live {
         mpsc,
     };
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    struct CaptureEvent {
+        packet: PacketQuery,
+        alert: Option<AlertRecord>,
+    }
+
+    fn record_timestamp_ms(seconds: i32, microseconds: i32) -> u64 {
+        if seconds >= 0 && microseconds >= 0 {
+            (seconds as u64)
+                .saturating_mul(1_000)
+                .saturating_add((microseconds as u64) / 1_000)
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        }
+    }
 
     struct Worker {
         stop: Arc<AtomicBool>,
@@ -118,7 +154,7 @@ mod live {
         snapshot: Interface,
         options: CaptureOptions,
         stop: Arc<AtomicBool>,
-        events: mpsc::SyncSender<PacketQuery>,
+        events: mpsc::SyncSender<CaptureEvent>,
     ) -> Result<CaptureCounts, String> {
         let started = Instant::now();
         let mut next_interface_check = started;
@@ -128,6 +164,14 @@ mod live {
             allowed_resolvers: options.allowed_resolvers.clone(),
             ..Default::default()
         });
+        let mut stateful_tracker = if options.stateful_anomalies {
+            Some(
+                StatefulDnsTracker::new(options.stateful_policy.clone())
+                    .map_err(|e| e.to_owned())?,
+            )
+        } else {
+            None
+        };
         while started.elapsed() < options.duration && !stop.load(Ordering::Relaxed) {
             if platform::interrupted() {
                 counts.interrupted = true;
@@ -165,20 +209,64 @@ mod live {
                     counts.truncated += 1;
                     continue;
                 }
+                let ts_ms = record_timestamp_ms(record.seconds, record.microseconds);
                 match decode_frame(DLT_EN10MB, record.frame) {
                     Ok(packet) => {
                         if !snapshot.addresses.contains(&packet.source_ip) {
                             return Err("限定filter外の送信元を受信したため停止しました".into());
                         }
                         counts.queries += 1;
-                        let is_anomalous = anomaly_policy
-                            .as_ref()
-                            .is_some_and(|policy| inspect_packet_query(&packet, policy).anomalous);
-                        if is_anomalous {
-                            counts.anomalies += 1;
+                        let mut reasons = Vec::new();
+                        if let Some(policy) = &anomaly_policy {
+                            let verdict = inspect_packet_query(&packet, policy);
+                            for r in verdict.reasons {
+                                reasons.push(r.format_display(options.show_endpoints));
+                            }
                         }
-                        if options.show_names || options.show_endpoints || is_anomalous {
-                            match events.try_send(packet) {
+                        let (
+                            domain_hash,
+                            apex_hash,
+                            unique_subdomains,
+                            subdomain_bytes,
+                            window_queries,
+                        ) = if let Some(tracker) = stateful_tracker.as_mut() {
+                            let obs = tracker.observe(&packet.dns, ts_ms);
+                            for r in obs.reasons {
+                                reasons.push(r.format_display());
+                            }
+                            (
+                                obs.domain_hash,
+                                obs.apex_hash,
+                                obs.unique_subdomains,
+                                obs.subdomain_bytes,
+                                obs.window_queries,
+                            )
+                        } else {
+                            let h = hash_labels_lowercase(&packet.dns.labels);
+                            (h, h, 0, 0, 0)
+                        };
+                        let alert = if !reasons.is_empty() {
+                            counts.anomalies += 1;
+                            Some(AlertRecord {
+                                timestamp_ms: ts_ms,
+                                mode: "live",
+                                domain_hash,
+                                apex_hash,
+                                domain: options.show_names.then(|| packet.dns.escaped_name()),
+                                source_ip: options.show_endpoints.then_some(packet.source_ip),
+                                destination_ip: options
+                                    .show_endpoints
+                                    .then_some(packet.destination_ip),
+                                reasons,
+                                unique_subdomains,
+                                subdomain_bytes,
+                                window_queries,
+                            })
+                        } else {
+                            None
+                        };
+                        if options.show_names || options.show_endpoints || alert.is_some() {
+                            match events.try_send(CaptureEvent { packet, alert }) {
                                 Ok(()) => (),
                                 Err(mpsc::TrySendError::Full(_)) => counts.display_dropped += 1,
                                 Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -209,6 +297,13 @@ mod live {
             return Err("初期化中にinterface情報が変わりました".into());
         }
         let _signals = Signals::install()?;
+        // Spawn the background UDS alert sender only after privilege drop and
+        // single-threaded credential resolution so `veil_single_threaded()` never
+        // rejects capture startup (R2A-06).
+        let mut uds_sink = match &options.alert_uds {
+            Some(path) => Some(UdsAlertSink::new(path.clone()).map_err(|e| e.to_owned())?),
+            None => None,
+        };
         let (sender, receiver) = mpsc::sync_channel(16);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
@@ -226,46 +321,57 @@ mod live {
             stop,
             handle: Some(handle),
         };
-        writeln!(out, "mode=live access=read-only direction=outbound checksum=unverified names={} endpoints={}",
-            options.show_names, options.show_endpoints).map_err(|_| "標準出力への表示に失敗しました")?;
-        let display_policy = options.detect_anomalies.then(|| DnsAnomalyPolicy {
-            allowed_resolvers: options.allowed_resolvers.clone(),
-            ..Default::default()
-        });
+        if options.alert_format == AlertFormat::Text {
+            writeln!(out, "mode=live access=read-only direction=outbound checksum=unverified names={} endpoints={}",
+                options.show_names, options.show_endpoints).map_err(|_| "標準出力への表示に失敗しました")?;
+        }
         let display = (|| -> io::Result<()> {
-            while let Ok(packet) = receiver.recv() {
-                if options.show_names {
-                    writeln!(
-                        out,
-                        "query id={} type={} class={} name={}",
-                        packet.dns.id,
-                        packet.dns.query_type,
-                        packet.dns.query_class,
-                        packet.dns.escaped_name()
-                    )?;
-                }
-                if options.show_endpoints {
-                    writeln!(
-                        out,
-                        "endpoint {} -> {}",
-                        std::net::SocketAddr::new(packet.source_ip, packet.source_port),
-                        std::net::SocketAddr::new(packet.destination_ip, packet.destination_port)
-                    )?;
-                }
-                if let Some(policy) = &display_policy {
-                    let verdict = inspect_packet_query(&packet, policy);
-                    if verdict.anomalous {
+            while let Ok(ev) = receiver.recv() {
+                if options.alert_format == AlertFormat::Text {
+                    if options.show_names {
                         writeln!(
                             out,
-                            "anomaly reasons={}",
-                            verdict.format_reasons(options.show_endpoints)
+                            "query id={} type={} class={} name={}",
+                            ev.packet.dns.id,
+                            ev.packet.dns.query_type,
+                            ev.packet.dns.query_class,
+                            ev.packet.dns.escaped_name()
                         )?;
+                    }
+                    if options.show_endpoints {
+                        writeln!(
+                            out,
+                            "endpoint {} -> {}",
+                            std::net::SocketAddr::new(ev.packet.source_ip, ev.packet.source_port),
+                            std::net::SocketAddr::new(
+                                ev.packet.destination_ip,
+                                ev.packet.destination_port
+                            )
+                        )?;
+                    }
+                }
+                if let Some(alert) = &ev.alert {
+                    if let Some(sink) = uds_sink.as_mut() {
+                        let _ = sink.send_alert(alert);
+                    }
+                    match options.alert_format {
+                        AlertFormat::Text => {
+                            writeln!(out, "anomaly reasons=[{}]", alert.reasons.join(", "))?;
+                        }
+                        AlertFormat::Ndjson => {
+                            writeln!(out, "{}", alert.to_ndjson_line())?;
+                        }
                     }
                 }
             }
             Ok(())
         })();
-        let counts = worker.finish()?;
+        let mut counts = worker.finish()?;
+        if let Some(sink) = uds_sink {
+            let (sent, dropped) = sink.finish();
+            counts.uds_alerts_sent = sent;
+            counts.uds_alerts_dropped = dropped;
+        }
         if let Err(error) = display
             && error.kind() != io::ErrorKind::BrokenPipe
         {
@@ -326,6 +432,10 @@ mod live {
                 show_endpoints: false,
                 detect_anomalies: false,
                 allowed_resolvers: Vec::new(),
+                stateful_anomalies: false,
+                stateful_policy: StatefulDnsPolicy::default(),
+                alert_format: AlertFormat::Text,
+                alert_uds: None,
             }
         }
         fn snapshot() -> Interface {
@@ -395,7 +505,7 @@ mod live {
             let counts = capture_loop(source, snapshot, options(), stop, sender).unwrap();
             assert_eq!(counts.queries, 1);
             assert_eq!(
-                receiver.try_iter().next().unwrap().source_ip,
+                receiver.try_iter().next().unwrap().packet.source_ip,
                 "2001:db8::10".parse::<std::net::IpAddr>().unwrap()
             );
         }

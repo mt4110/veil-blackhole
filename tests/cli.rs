@@ -278,3 +278,80 @@ fn replay_anomaly_and_resolver_allowlist_flags_work_and_fail_closed_on_dns_forma
     assert_eq!(cap_unknown.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&cap_unknown.stderr).contains("未知"));
 }
+
+#[test]
+fn version_flag_and_ndjson_stateful_uds_alerting_work() {
+    for flag in ["--version", "-V"] {
+        let ver = run(&[flag]);
+        assert!(ver.status.success());
+        let text = String::from_utf8(ver.stdout).unwrap();
+        assert!(
+            text.starts_with("veil-blackhole 0.2.0 (commit "),
+            "unexpected version output: {text}"
+        );
+    }
+
+    // R1-20: --window-secs before --stateful must succeed in any flag order.
+    let order_ok = run(&[
+        "replay",
+        "--fixture",
+        "tests/fixtures/query-a.hex",
+        "--window-secs",
+        "60",
+        "--max-domains",
+        "128",
+        "--stateful",
+    ]);
+    assert!(order_ok.status.success());
+
+    // NDJSON replay output redacts domain/IP by default and emits valid JSON lines.
+    let ndjson = run(&[
+        "replay",
+        "--fixture",
+        "tests/fixtures/query-a.hex",
+        "--allowed-resolver",
+        "192.0.2.99",
+        "--stateful",
+        "--alert-format",
+        "ndjson",
+    ]);
+    assert!(ndjson.status.success());
+    let ndjson_out = String::from_utf8(ndjson.stdout).unwrap();
+    assert!(ndjson_out.contains("\"schema_version\":\"veil-blackhole.alert.v1\""));
+    assert!(ndjson_out.contains("\"domain\":\"[redacted]\""));
+    assert!(ndjson_out.contains("\"destination_ip\":\"[redacted]\""));
+    assert!(!ndjson_out.contains("tracker.test"));
+    assert!(!ndjson_out.contains("198.51.100.53"));
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("bh-cli-uds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sink.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let receiver = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = String::new();
+            conn.read_to_string(&mut buf).unwrap();
+            buf
+        });
+
+        let uds_res = run(&[
+            "replay",
+            "--fixture",
+            "tests/fixtures/query-a.hex",
+            "--allowed-resolver",
+            "192.0.2.99",
+            "--alert-uds",
+            sock.to_str().unwrap(),
+        ]);
+        assert!(uds_res.status.success());
+        let delivered = receiver.join().unwrap();
+        assert!(delivered.contains("\"schema_version\":\"veil-blackhole.alert.v1\""));
+        assert!(delivered.contains("UnauthorizedResolver([redacted])"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

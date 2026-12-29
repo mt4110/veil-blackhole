@@ -1,5 +1,6 @@
 //! Read-only capture and decoders. There is no packet sender.
 
+pub mod alert;
 pub mod anomaly;
 pub mod bpf;
 pub mod decode;
@@ -12,3 +13,4 @@ pub mod fixture;
 mod platform;
 pub mod privilege;
 pub mod records;
+pub mod stateful;

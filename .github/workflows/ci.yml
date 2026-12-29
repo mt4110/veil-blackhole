@@ -1,24 +1,45 @@
-name: Offline checks
+name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  offline:
-    runs-on: macos-15
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          version: 2026.1.4
-          cache: false
-      - name: Offline tests, build, and learning commands
-        run: mise run check-ci
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --locked
+      - name: Verify zero Python files
+        run: |
+          py_files=$(git ls-files '*.py' '*.pyi' '*.pyw')
+          if [[ -n "$py_files" ]]; then
+            printf 'Forbidden Python files found:\n%s\n' "$py_files" >&2
+            exit 1
+          fi
+      - name: Verify --version output
+        run: |
+          out=$(cargo run --locked -- --version)
+          printf '%s\n' "$out"
+          [[ "$out" == veil-blackhole* ]]

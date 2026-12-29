@@ -83,14 +83,40 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn is_reverse_ptr_domain(labels: &[Vec<u8>]) -> bool {
-    let n = labels.len();
-    if n < 2 {
+fn is_canonical_ipv4_octet(label: &[u8]) -> bool {
+    if label.is_empty() || label.len() > 3 || !label.iter().all(u8::is_ascii_digit) {
         return false;
     }
-    labels[n - 1].eq_ignore_ascii_case(b"arpa")
-        && (labels[n - 2].eq_ignore_ascii_case(b"in-addr")
-            || labels[n - 2].eq_ignore_ascii_case(b"ip6"))
+    if label.len() > 1 && label[0] == b'0' {
+        return false;
+    }
+    std::str::from_utf8(label)
+        .ok()
+        .and_then(|s| s.parse::<u8>().ok())
+        .is_some()
+}
+
+pub(crate) fn is_strict_reverse_ptr_name(labels: &[Vec<u8>]) -> bool {
+    let n = labels.len();
+    if n == 6
+        && labels[5].eq_ignore_ascii_case(b"arpa")
+        && labels[4].eq_ignore_ascii_case(b"in-addr")
+    {
+        return labels[..4].iter().all(|l| is_canonical_ipv4_octet(l));
+    }
+    if n == 34
+        && labels[33].eq_ignore_ascii_case(b"arpa")
+        && labels[32].eq_ignore_ascii_case(b"ip6")
+    {
+        return labels[..32]
+            .iter()
+            .all(|l| l.len() == 1 && l[0].is_ascii_hexdigit());
+    }
+    false
+}
+
+fn is_reverse_ptr_domain(labels: &[Vec<u8>]) -> bool {
+    is_strict_reverse_ptr_name(labels)
 }
 
 fn is_hyphenated_word_label(label: &[u8]) -> bool {
@@ -153,7 +179,7 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
     while labels.last().is_some_and(Vec::is_empty) {
         labels = &labels[..labels.len() - 1];
     }
-    let is_ptr = is_reverse_ptr_domain(labels);
+    let is_ptr = query.query_type == 12 && is_reverse_ptr_domain(labels);
     let total_len: usize = labels.iter().map(Vec::len).sum::<usize>() + labels.len();
     if !is_ptr && total_len > policy.max_total_len {
         reasons.push(AnomalyReason::ExcessiveTotalLength {
@@ -287,12 +313,45 @@ mod tests {
             "github-production-release-asset.s3.amazonaws.com",
             "my-app-loadbalancer-1234567890.ap-northeast-1.elb.amazonaws.com",
             "550e8400-e29b-41d4-a716-446655440000.svc.example.com",
-            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
-            "1.113.0.203.in-addr.arpa",
         ] {
             let v = inspect_dns_query(&make_query(domain), &policy);
             assert!(!v.anomalous, "false positive on {domain}: {:?}", v.reasons);
         }
+        // Genuine PTR (QTYPE=12) IPv4 and IPv6 reverse lookups -> 0 FP
+        for ptr_domain in [
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+            "1.113.0.203.in-addr.arpa",
+        ] {
+            let mut q = make_query(ptr_domain);
+            q.query_type = 12;
+            let v = inspect_dns_query(&q, &policy);
+            assert!(
+                !v.anomalous,
+                "false positive on PTR {ptr_domain}: {:?}",
+                v.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn catches_arbitrary_payload_ptr_tunneling_under_arpa() {
+        let policy = DnsAnomalyPolicy::default();
+        // R2A-10: QTYPE=PTR with non-canonical payload labels under .in-addr.arpa MUST be caught.
+        let mut fake_ptr = make_query(
+            "mzxw6ytboi2dqnzqg.e3tknrwgy4dsnjxge.4tgnjxgq2dmnzwg43.1.113.0.203.in-addr.arpa",
+        );
+        fake_ptr.query_type = 12;
+        assert!(
+            inspect_dns_query(&fake_ptr, &policy).anomalous,
+            "PTR tunneling with extra payload labels under in-addr.arpa must be caught"
+        );
+        // Non-PTR QTYPE=A targeting valid 32-nibble ip6.arpa MUST NOT get PTR exemption.
+        let non_ptr_ip6 =
+            make_query("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa");
+        assert!(
+            inspect_dns_query(&non_ptr_ip6, &policy).anomalous,
+            "non-PTR QTYPE=A on 34-label ip6.arpa must not bypass depth check"
+        );
     }
 
     #[test]
