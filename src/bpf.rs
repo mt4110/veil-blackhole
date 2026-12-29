@@ -12,7 +12,9 @@ pub struct CaptureOptions {
     pub show_names: bool,
     pub show_endpoints: bool,
     pub detect_anomalies: bool,
+    pub detect_doh_dot: bool,
     pub allowed_resolvers: Vec<IpAddr>,
+    pub allowed_doh_domains: Vec<String>,
     pub stateful_anomalies: bool,
     pub stateful_policy: StatefulDnsPolicy,
     pub alert_format: AlertFormat,
@@ -162,6 +164,8 @@ mod live {
         let mut counts = CaptureCounts::default();
         let anomaly_policy = options.detect_anomalies.then(|| DnsAnomalyPolicy {
             allowed_resolvers: options.allowed_resolvers.clone(),
+            detect_doh_dot: options.detect_doh_dot,
+            allowed_doh_domains: options.allowed_doh_domains.clone(),
             ..Default::default()
         });
         let mut stateful_tracker = if options.stateful_anomalies {
@@ -431,7 +435,9 @@ mod live {
                 show_names: true,
                 show_endpoints: false,
                 detect_anomalies: false,
+                detect_doh_dot: true,
                 allowed_resolvers: Vec::new(),
+                allowed_doh_domains: Vec::new(),
                 stateful_anomalies: false,
                 stateful_policy: StatefulDnsPolicy::default(),
                 alert_format: AlertFormat::Text,

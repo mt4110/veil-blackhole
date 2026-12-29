@@ -13,12 +13,18 @@
 //! per-domain unique-hash ring, and fixed beacon timestamp ring) to resist memory-exhaustion DoS
 //! from random-domain floods.
 
-use crate::dns::DnsQuery;
+use crate::anomaly::normalize_ip;
+use crate::dns::{DnsQuery, RCODE_NXDOMAIN};
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 const MAX_DOMAIN_CAPACITY_HARD_LIMIT: usize = 16_384;
+const MAX_SOURCES_CAPACITY_HARD_LIMIT: usize = 16_384;
 const MAX_BUCKETS_HARD_LIMIT: usize = 120;
 const BEACON_RING_CAPACITY: usize = 16;
+
+/// Default EDNS0 safe UDP DNS response payload size (DNS Flag Day 2020: 1232 bytes).
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1232;
 
 /// Policy governing sliding-window stateful DNS anomaly detection.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,6 +127,16 @@ pub enum StatefulReason {
         query_count: u64,
         unique_count: usize,
         max: u64,
+    },
+    NxdomainStorm {
+        nxdomain_count: u64,
+        max: u64,
+        window_responses: u64,
+    },
+    OversizedDnsResponse {
+        response_bytes: usize,
+        max: usize,
+        window_oversized: u64,
     },
 }
 
@@ -614,6 +630,341 @@ impl StatefulDnsTracker {
     }
 }
 
+/// Policy governing bounded-memory stateful DNS response observation (NXDOMAIN storms and
+/// oversized DNS responses).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResponseObservationPolicy {
+    pub window_secs: u64,
+    pub bucket_secs: u64,
+    pub max_tracked_sources: usize,
+    pub max_nxdomain_per_window: u64,
+    pub max_response_bytes: usize,
+}
+
+impl Default for ResponseObservationPolicy {
+    fn default() -> Self {
+        Self {
+            window_secs: 60,
+            bucket_secs: 5,
+            max_tracked_sources: 1024,
+            max_nxdomain_per_window: 20,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
+impl ResponseObservationPolicy {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(10..=3600).contains(&self.window_secs) {
+            return Err("response window_secsは10〜3600秒で指定してください");
+        }
+        if self.bucket_secs == 0 || self.bucket_secs > self.window_secs {
+            return Err("response bucket_secsが不正です");
+        }
+        let buckets = self.window_secs.div_ceil(self.bucket_secs) as usize;
+        if !(1..=MAX_BUCKETS_HARD_LIMIT).contains(&buckets) {
+            return Err("response時間窓バケット数が上限を超えています");
+        }
+        if !(1..=MAX_SOURCES_CAPACITY_HARD_LIMIT).contains(&self.max_tracked_sources) {
+            return Err("max_tracked_sourcesは1〜16384で指定してください");
+        }
+        if self.max_nxdomain_per_window == 0 {
+            return Err("max_nxdomain_per_windowは1以上で指定してください");
+        }
+        if !(64..=65535).contains(&self.max_response_bytes) {
+            return Err("max_response_bytesは64〜65535で指定してください");
+        }
+        Ok(())
+    }
+
+    fn bucket_count(&self) -> usize {
+        self.window_secs
+            .div_ceil(self.bucket_secs)
+            .clamp(1, MAX_BUCKETS_HARD_LIMIT as u64) as usize
+    }
+}
+
+/// Observation input for a DNS response event (from decoded packet or replay feed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsResponseEvent {
+    pub client_ip: IpAddr,
+    pub resolver_ip: Option<IpAddr>,
+    pub rcode: u16,
+    pub response_bytes: usize,
+    pub domain_hash: u64,
+    pub timestamp_ms: u64,
+}
+
+/// Summary produced for every observed DNS response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResponseObservation {
+    pub anomalous: bool,
+    pub reasons: Vec<StatefulReason>,
+    pub window_responses: u64,
+    pub window_nxdomains: u64,
+    pub window_oversized: u64,
+    pub response_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ResponseBucket {
+    responses: u64,
+    nxdomains: u64,
+    oversized: u64,
+}
+
+#[derive(Clone, Debug)]
+struct SourceResponseWindow {
+    buckets: Vec<ResponseBucket>,
+    current_bucket_id: u64,
+    total_responses: u64,
+    total_nxdomains: u64,
+    total_oversized: u64,
+    last_ts_ms: u64,
+}
+
+impl SourceResponseWindow {
+    fn new(bucket_count: usize, initial_bucket_id: u64) -> Self {
+        Self {
+            buckets: vec![ResponseBucket::default(); bucket_count],
+            current_bucket_id: initial_bucket_id,
+            total_responses: 0,
+            total_nxdomains: 0,
+            total_oversized: 0,
+            last_ts_ms: 0,
+        }
+    }
+
+    fn advance_to(&mut self, bucket_id: u64) {
+        if bucket_id <= self.current_bucket_id {
+            return;
+        }
+        let delta = bucket_id - self.current_bucket_id;
+        let n = self.buckets.len() as u64;
+        if delta >= n {
+            for b in &mut self.buckets {
+                *b = ResponseBucket::default();
+            }
+            self.total_responses = 0;
+            self.total_nxdomains = 0;
+            self.total_oversized = 0;
+            self.current_bucket_id = bucket_id;
+            return;
+        }
+        for step in 1..=delta {
+            let idx = ((self.current_bucket_id + step) % n) as usize;
+            let expired = self.buckets[idx];
+            self.total_responses = self.total_responses.saturating_sub(expired.responses);
+            self.total_nxdomains = self.total_nxdomains.saturating_sub(expired.nxdomains);
+            self.total_oversized = self.total_oversized.saturating_sub(expired.oversized);
+            self.buckets[idx] = ResponseBucket::default();
+        }
+        self.current_bucket_id = bucket_id;
+    }
+
+    fn record(
+        &mut self,
+        rcode: u16,
+        response_bytes: usize,
+        timestamp_ms: u64,
+        policy: &ResponseObservationPolicy,
+    ) -> Vec<StatefulReason> {
+        let now_ms = timestamp_ms.max(self.last_ts_ms);
+        self.last_ts_ms = now_ms;
+        let bucket_ms = policy.bucket_secs.saturating_mul(1_000);
+        let bucket_id = (now_ms / bucket_ms).max(self.current_bucket_id);
+        self.advance_to(bucket_id);
+
+        let slot = (self.current_bucket_id % (self.buckets.len() as u64)) as usize;
+        self.buckets[slot].responses = self.buckets[slot].responses.saturating_add(1);
+        self.total_responses = self.total_responses.saturating_add(1);
+
+        let mut reasons = Vec::new();
+        if rcode == RCODE_NXDOMAIN {
+            self.buckets[slot].nxdomains = self.buckets[slot].nxdomains.saturating_add(1);
+            self.total_nxdomains = self.total_nxdomains.saturating_add(1);
+            if self.total_nxdomains >= policy.max_nxdomain_per_window {
+                reasons.push(StatefulReason::NxdomainStorm {
+                    nxdomain_count: self.total_nxdomains,
+                    max: policy.max_nxdomain_per_window,
+                    window_responses: self.total_responses,
+                });
+            }
+        }
+        if response_bytes > policy.max_response_bytes {
+            self.buckets[slot].oversized = self.buckets[slot].oversized.saturating_add(1);
+            self.total_oversized = self.total_oversized.saturating_add(1);
+            reasons.push(StatefulReason::OversizedDnsResponse {
+                response_bytes,
+                max: policy.max_response_bytes,
+                window_oversized: self.total_oversized,
+            });
+        }
+        reasons
+    }
+}
+
+struct ResponseLruNode {
+    key: IpAddr,
+    state: SourceResponseWindow,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Fixed-capacity O(1) LRU tracker of per-source DNS response sliding windows.
+///
+/// Tracks NXDOMAIN storms (`rcode == 3`) and oversized DNS responses (`response_bytes >
+/// max_response_bytes`) with strictly bounded memory (`max_tracked_sources` slots and fixed
+/// sliding buckets).
+pub struct StatefulResponseTracker {
+    policy: ResponseObservationPolicy,
+    bucket_count: usize,
+    nodes: Vec<Option<ResponseLruNode>>,
+    free_slots: Vec<usize>,
+    index: HashMap<IpAddr, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    evictions: u64,
+}
+
+impl StatefulResponseTracker {
+    pub fn new(policy: ResponseObservationPolicy) -> Result<Self, &'static str> {
+        policy.validate()?;
+        let bucket_count = policy.bucket_count();
+        let cap = policy.max_tracked_sources;
+        Ok(Self {
+            policy,
+            bucket_count,
+            nodes: Vec::with_capacity(cap.min(256)),
+            free_slots: Vec::new(),
+            index: HashMap::with_capacity(cap.min(256)),
+            head: None,
+            tail: None,
+            evictions: 0,
+        })
+    }
+
+    pub fn policy(&self) -> &ResponseObservationPolicy {
+        &self.policy
+    }
+
+    pub fn tracked_sources(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn slot_capacity_used(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn eviction_count(&self) -> u64 {
+        self.evictions
+    }
+
+    /// Observe a DNS response event for its normalized client source IP.
+    pub fn observe_response(&mut self, event: &DnsResponseEvent) -> ResponseObservation {
+        let key = normalize_ip(event.client_ip);
+        let bucket_ms = self.policy.bucket_secs.saturating_mul(1_000);
+        let bucket_id = event.timestamp_ms / bucket_ms;
+
+        let idx = if let Some(&existing) = self.index.get(&key) {
+            self.move_to_front(existing);
+            existing
+        } else {
+            self.insert_front(key, bucket_id)
+        };
+
+        let policy = self.policy.clone();
+        let node = self.nodes[idx].as_mut().expect("active response LRU slot");
+        let reasons = node.state.record(
+            event.rcode,
+            event.response_bytes,
+            event.timestamp_ms,
+            &policy,
+        );
+        ResponseObservation {
+            anomalous: !reasons.is_empty(),
+            reasons,
+            window_responses: node.state.total_responses,
+            window_nxdomains: node.state.total_nxdomains,
+            window_oversized: node.state.total_oversized,
+            response_bytes: event.response_bytes,
+        }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("active response LRU slot");
+            (node.prev, node.next)
+        };
+        if let Some(p) = prev {
+            self.nodes[p].as_mut().expect("prev slot").next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.nodes[n].as_mut().expect("next slot").prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let node = self.nodes[idx].as_mut().expect("active response LRU slot");
+        node.prev = None;
+        node.next = None;
+    }
+
+    fn push_front_existing(&mut self, idx: usize) {
+        let old_head = self.head;
+        {
+            let node = self.nodes[idx].as_mut().expect("active response LRU slot");
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            self.nodes[h].as_mut().expect("head slot").prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_front_existing(idx);
+    }
+
+    fn insert_front(&mut self, key: IpAddr, bucket_id: u64) -> usize {
+        if self.index.len() >= self.policy.max_tracked_sources {
+            let evicted_idx = self.tail.expect("non-empty response LRU has tail");
+            self.detach(evicted_idx);
+            let old = self.nodes[evicted_idx].take().expect("evicted slot");
+            self.index.remove(&old.key);
+            self.free_slots.push(evicted_idx);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+
+        let state = SourceResponseWindow::new(self.bucket_count, bucket_id);
+        let node = ResponseLruNode {
+            key,
+            state,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free_slots.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.index.insert(key, idx);
+        self.push_front_existing(idx);
+        idx
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,6 +1181,149 @@ mod tests {
             );
         }
         assert_eq!(tracker.tracked_domains(), 64);
+        assert_eq!(tracker.eviction_count(), 10_000 - 64);
+    }
+
+    #[test]
+    fn response_tracker_detects_nxdomain_storm_and_oversized_response_with_zero_fp() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let mut tracker =
+            StatefulResponseTracker::new(ResponseObservationPolicy::default()).unwrap();
+        let client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+
+        // Benign responses (NOERROR + occasional 3 NXDOMAINs + <= 1232 B) -> 0 FP
+        for i in 0..50u64 {
+            let rcode = if i < 3 { RCODE_NXDOMAIN } else { 0 };
+            let obs = tracker.observe_response(&DnsResponseEvent {
+                client_ip: client,
+                resolver_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53))),
+                rcode,
+                response_bytes: if i == 10 { 1232 } else { 128 },
+                domain_hash: i,
+                timestamp_ms: 1_000 + i * 200,
+            });
+            assert!(
+                !obs.anomalous,
+                "unexpected FP on benign response: {:?}",
+                obs.reasons
+            );
+        }
+
+        // Oversized response (> 1232 B) -> detected immediately
+        let big = tracker.observe_response(&DnsResponseEvent {
+            client_ip: client,
+            resolver_ip: None,
+            rcode: 0,
+            response_bytes: 1233,
+            domain_hash: 99,
+            timestamp_ms: 20_000,
+        });
+        assert!(big.anomalous);
+        assert!(big.reasons.iter().any(|r| matches!(
+            r,
+            StatefulReason::OversizedDnsResponse {
+                response_bytes: 1233,
+                max: 1232,
+                window_oversized: 1
+            }
+        )));
+
+        // NXDOMAIN storm (20 NXDOMAINs in sliding window, using IPv4-mapped IPv6 normalization)
+        let mapped_client = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 20).to_ipv6_mapped());
+        let plain_client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
+        let mut storm_hit = false;
+        for i in 0..20u64 {
+            let ip = if i % 2 == 0 {
+                mapped_client
+            } else {
+                plain_client
+            };
+            let obs = tracker.observe_response(&DnsResponseEvent {
+                client_ip: ip,
+                resolver_ip: None,
+                rcode: RCODE_NXDOMAIN,
+                response_bytes: 96,
+                domain_hash: i,
+                timestamp_ms: 50_000 + i * 100,
+            });
+            if obs
+                .reasons
+                .iter()
+                .any(|r| matches!(r, StatefulReason::NxdomainStorm { .. }))
+            {
+                storm_hit = true;
+            }
+        }
+        assert!(
+            storm_hit,
+            "NXDOMAIN storm across mapped/plain IPv4 must trigger"
+        );
+        assert_eq!(tracker.tracked_sources(), 2);
+
+        // Window expiration resets NXDOMAIN counter
+        let after_window = tracker.observe_response(&DnsResponseEvent {
+            client_ip: plain_client,
+            resolver_ip: None,
+            rcode: RCODE_NXDOMAIN,
+            response_bytes: 96,
+            domain_hash: 500,
+            timestamp_ms: 200_000,
+        });
+        assert!(!after_window.anomalous);
+        assert_eq!(after_window.window_nxdomains, 1);
+
+        // Extended EDNS0 RCODE 259 (low nibble 3) must NOT be counted as NXDOMAIN.
+        for i in 0..25u64 {
+            let obs = tracker.observe_response(&DnsResponseEvent {
+                client_ip: client,
+                resolver_ip: None,
+                rcode: 259,
+                response_bytes: 128,
+                domain_hash: 700 + i,
+                timestamp_ms: 210_000 + i * 100,
+            });
+            assert!(
+                !obs.anomalous,
+                "extended RCODE 259 must not trigger NXDOMAIN storm: {:?}",
+                obs.reasons
+            );
+        }
+
+        // IPv6 client source works cleanly
+        let v6_obs = tracker.observe_response(&DnsResponseEvent {
+            client_ip: IpAddr::V6("2001:db8::99".parse::<Ipv6Addr>().unwrap()),
+            resolver_ip: None,
+            rcode: 0,
+            response_bytes: 2048,
+            domain_hash: 600,
+            timestamp_ms: 200_100,
+        });
+        assert!(v6_obs.anomalous);
+    }
+
+    #[test]
+    fn response_tracker_enforces_strict_o1_memory_cap_under_source_flood() {
+        use std::net::Ipv4Addr;
+        let policy = ResponseObservationPolicy {
+            max_tracked_sources: 64,
+            ..Default::default()
+        };
+        let mut tracker = StatefulResponseTracker::new(policy).unwrap();
+        for i in 0..10_000u32 {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32.wrapping_add(i)));
+            let _ = tracker.observe_response(&DnsResponseEvent {
+                client_ip: ip,
+                resolver_ip: None,
+                rcode: RCODE_NXDOMAIN,
+                response_bytes: 96,
+                domain_hash: u64::from(i),
+                timestamp_ms: u64::from(i) * 5,
+            });
+            assert!(tracker.tracked_sources() <= 64);
+            assert!(tracker.slot_capacity_used() <= 64);
+        }
+        assert_eq!(tracker.tracked_sources(), 64);
+        assert_eq!(tracker.slot_capacity_used(), 64);
         assert_eq!(tracker.eviction_count(), 10_000 - 64);
     }
 }

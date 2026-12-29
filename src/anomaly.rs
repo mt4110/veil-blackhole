@@ -19,7 +19,158 @@
 
 use crate::decode::PacketQuery;
 use crate::dns::DnsQuery;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+pub const DOT_PORT: u16 = 853;
+pub const DOH_HTTPS_PORT: u16 = 443;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportProtocol {
+    Udp,
+    Tcp,
+}
+
+impl TransportProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+        }
+    }
+}
+
+/// L3/L4 flow metadata used to evaluate DoT (`port 853`), DoH (`port 443` to known resolver IPs
+/// or DoH SNI), and unregistered public DNS resolvers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointFlow {
+    pub source_ip: IpAddr,
+    pub destination_ip: IpAddr,
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub protocol: TransportProtocol,
+    pub server_name: Option<String>,
+}
+
+/// Known DoH/DoT resolver domain suffixes mapped to static provider identifiers (never leaks raw
+/// queried subdomains in default redacted alerts).
+const KNOWN_DOH_DOT_DOMAINS: &[(&str, &str)] = &[
+    ("dns.google", "google"),
+    ("dns.google.com", "google"),
+    ("cloudflare-dns.com", "cloudflare"),
+    ("one.one.one.one", "cloudflare"),
+    ("dns.quad9.net", "quad9"),
+    ("dns9.quad9.net", "quad9"),
+    ("dns10.quad9.net", "quad9"),
+    ("dns11.quad9.net", "quad9"),
+    ("doh.opendns.com", "opendns"),
+    ("dns.opendns.com", "opendns"),
+    ("doh.familyshield.opendns.com", "opendns"),
+    ("dns.nextdns.io", "nextdns"),
+    ("dns.adguard-dns.com", "adguard"),
+    ("dns.adguard.com", "adguard"),
+    ("unfiltered.adguard-dns.com", "adguard"),
+    ("family.adguard-dns.com", "adguard"),
+    ("doh.cleanbrowsing.org", "cleanbrowsing"),
+    ("dns.mullvad.net", "mullvad"),
+    ("doh.mullvad.net", "mullvad"),
+    ("dns.switch.ch", "switch"),
+    ("doh.dns.sb", "dns-sb"),
+    ("dns.controld.com", "controld"),
+    ("freedns.controld.com", "controld"),
+    ("doh.applied-privacy.net", "applied-privacy"),
+];
+
+const KNOWN_DOH_DOT_IPV4: &[(Ipv4Addr, &str)] = &[
+    (Ipv4Addr::new(8, 8, 8, 8), "google"),
+    (Ipv4Addr::new(8, 8, 4, 4), "google"),
+    (Ipv4Addr::new(1, 1, 1, 1), "cloudflare"),
+    (Ipv4Addr::new(1, 0, 0, 1), "cloudflare"),
+    (Ipv4Addr::new(1, 1, 1, 2), "cloudflare"),
+    (Ipv4Addr::new(1, 0, 0, 2), "cloudflare"),
+    (Ipv4Addr::new(1, 1, 1, 3), "cloudflare"),
+    (Ipv4Addr::new(1, 0, 0, 3), "cloudflare"),
+    (Ipv4Addr::new(9, 9, 9, 9), "quad9"),
+    (Ipv4Addr::new(149, 112, 112, 112), "quad9"),
+    (Ipv4Addr::new(9, 9, 9, 10), "quad9"),
+    (Ipv4Addr::new(149, 112, 112, 10), "quad9"),
+    (Ipv4Addr::new(9, 9, 9, 11), "quad9"),
+    (Ipv4Addr::new(149, 112, 112, 11), "quad9"),
+    (Ipv4Addr::new(208, 67, 222, 222), "opendns"),
+    (Ipv4Addr::new(208, 67, 220, 220), "opendns"),
+    (Ipv4Addr::new(94, 140, 14, 14), "adguard"),
+    (Ipv4Addr::new(94, 140, 15, 15), "adguard"),
+    (Ipv4Addr::new(45, 90, 28, 0), "nextdns"),
+    (Ipv4Addr::new(45, 90, 30, 0), "nextdns"),
+];
+
+const KNOWN_DOH_DOT_IPV6: &[(Ipv6Addr, &str)] = &[
+    (
+        Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+        "google",
+    ),
+    (
+        Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8844),
+        "google",
+    ),
+    (
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+        "cloudflare",
+    ),
+    (
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1001),
+        "cloudflare",
+    ),
+    (
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1112),
+        "cloudflare",
+    ),
+    (
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1002),
+        "cloudflare",
+    ),
+    (
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1113),
+        "cloudflare",
+    ),
+    (
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1003),
+        "cloudflare",
+    ),
+    (
+        Ipv6Addr::new(0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x00fe),
+        "quad9",
+    ),
+    (
+        Ipv6Addr::new(0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x0009),
+        "quad9",
+    ),
+    (
+        Ipv6Addr::new(0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x0010),
+        "quad9",
+    ),
+    (
+        Ipv6Addr::new(0x2620, 0x00fe, 0, 0, 0, 0, 0, 0x0011),
+        "quad9",
+    ),
+    (
+        Ipv6Addr::new(0x2620, 0x0119, 0x0035, 0, 0, 0, 0, 0x0035),
+        "opendns",
+    ),
+    (
+        Ipv6Addr::new(0x2620, 0x0119, 0x0053, 0, 0, 0, 0, 0x0053),
+        "opendns",
+    ),
+    (
+        Ipv6Addr::new(0x2a10, 0x50c0, 0, 0, 0, 0, 0x0ad1, 0x00ff),
+        "adguard",
+    ),
+    (
+        Ipv6Addr::new(0x2a10, 0x50c0, 0, 0, 0, 0, 0x0ad2, 0x00ff),
+        "adguard",
+    ),
+    (Ipv6Addr::new(0x2a07, 0xa8c0, 0, 0, 0, 0, 0, 0), "nextdns"),
+    (Ipv6Addr::new(0x2a07, 0xa8c1, 0, 0, 0, 0, 0, 0), "nextdns"),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DnsAnomalyPolicy {
@@ -31,8 +182,13 @@ pub struct DnsAnomalyPolicy {
     pub max_label_entropy_bits: f64,
     pub aggregate_subdomain_min_len: usize,
     pub aggregate_subdomain_max_entropy_bits: f64,
+    pub hyphenated_stripped_min_label_len: usize,
+    pub hyphenated_aggregate_min_len: usize,
+    pub hyphenated_max_entropy_bits: f64,
     pub numeric_label_min_len: usize,
     pub allowed_resolvers: Vec<IpAddr>,
+    pub detect_doh_dot: bool,
+    pub allowed_doh_domains: Vec<String>,
 }
 
 impl Default for DnsAnomalyPolicy {
@@ -46,21 +202,64 @@ impl Default for DnsAnomalyPolicy {
             max_label_entropy_bits: 3.6,
             aggregate_subdomain_min_len: 32,
             aggregate_subdomain_max_entropy_bits: 3.5,
+            hyphenated_stripped_min_label_len: 32,
+            hyphenated_aggregate_min_len: 48,
+            hyphenated_max_entropy_bits: 4.4,
             numeric_label_min_len: 24,
             allowed_resolvers: Vec::new(),
+            detect_doh_dot: true,
+            allowed_doh_domains: Vec::new(),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnomalyReason {
-    ExcessiveLabelLength { len: usize, max: usize },
-    HighEntropyLabel { len: usize, entropy_milli: u32 },
-    AggregateSubdomainEntropy { len: usize, entropy_milli: u32 },
-    NumericEncodedLabel { len: usize, digit_pct: u8 },
-    ExcessiveTotalLength { len: usize, max: usize },
-    ExcessiveLabelDepth { count: usize, max: usize },
-    UnauthorizedResolver { destination: IpAddr },
+    ExcessiveLabelLength {
+        len: usize,
+        max: usize,
+    },
+    HighEntropyLabel {
+        len: usize,
+        entropy_milli: u32,
+    },
+    AggregateSubdomainEntropy {
+        len: usize,
+        entropy_milli: u32,
+    },
+    NumericEncodedLabel {
+        len: usize,
+        digit_pct: u8,
+    },
+    ExcessiveTotalLength {
+        len: usize,
+        max: usize,
+    },
+    ExcessiveLabelDepth {
+        count: usize,
+        max: usize,
+    },
+    UnauthorizedResolver {
+        destination: IpAddr,
+    },
+    DohDotBypassDomain {
+        provider: &'static str,
+    },
+    DotEndpointBypass {
+        destination: IpAddr,
+        port: u16,
+        protocol: TransportProtocol,
+    },
+    DohEndpointBypass {
+        destination: IpAddr,
+        port: u16,
+        protocol: TransportProtocol,
+        provider: &'static str,
+    },
+    UnregisteredPublicResolver {
+        destination: IpAddr,
+        provider: &'static str,
+    },
 }
 
 impl AnomalyReason {
@@ -71,16 +270,133 @@ impl AnomalyReason {
                 format!("UnauthorizedResolver({destination})")
             }
             Self::UnauthorizedResolver { .. } => "UnauthorizedResolver([redacted])".to_owned(),
+            Self::DohDotBypassDomain { provider } => {
+                format!("DohDotBypassDomain(provider={provider})")
+            }
+            Self::DotEndpointBypass {
+                destination,
+                port,
+                protocol,
+            } if show_endpoints => {
+                format!(
+                    "DotEndpointBypass({destination}:{port}/{})",
+                    protocol.as_str()
+                )
+            }
+            Self::DotEndpointBypass { port, protocol, .. } => {
+                format!("DotEndpointBypass([redacted]:{port}/{})", protocol.as_str())
+            }
+            Self::DohEndpointBypass {
+                destination,
+                port,
+                protocol,
+                provider,
+            } if show_endpoints => {
+                format!(
+                    "DohEndpointBypass({destination}:{port}/{}, provider={provider})",
+                    protocol.as_str()
+                )
+            }
+            Self::DohEndpointBypass {
+                port,
+                protocol,
+                provider,
+                ..
+            } => {
+                format!(
+                    "DohEndpointBypass([redacted]:{port}/{}, provider={provider})",
+                    protocol.as_str()
+                )
+            }
+            Self::UnregisteredPublicResolver {
+                destination,
+                provider,
+            } if show_endpoints => {
+                format!("UnregisteredPublicResolver({destination}, provider={provider})")
+            }
+            Self::UnregisteredPublicResolver { provider, .. } => {
+                format!("UnregisteredPublicResolver([redacted], provider={provider})")
+            }
             other => format!("{other:?}"),
         }
     }
 }
 
-fn normalize_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         IpAddr::V4(v4) => IpAddr::V4(v4),
     }
+}
+
+fn labels_match_domain_suffix(labels: &[Vec<u8>], pattern: &str) -> bool {
+    let mut trimmed = labels;
+    while trimmed.last().is_some_and(Vec::is_empty) {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    let pat_labels: Vec<&[u8]> = pattern
+        .trim_end_matches('.')
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(str::as_bytes)
+        .collect();
+    if pat_labels.is_empty() || trimmed.len() < pat_labels.len() {
+        return false;
+    }
+    let offset = trimmed.len() - pat_labels.len();
+    trimmed[offset..]
+        .iter()
+        .zip(pat_labels.iter())
+        .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+}
+
+/// Returns the static provider name if `labels` matches a known DoH/DoT endpoint domain
+/// (case-insensitive exact or subdomain suffix match).
+pub fn is_known_doh_dot_domain(labels: &[Vec<u8>]) -> Option<&'static str> {
+    for &(suffix, provider) in KNOWN_DOH_DOT_DOMAINS {
+        if labels_match_domain_suffix(labels, suffix) {
+            return Some(provider);
+        }
+    }
+    None
+}
+
+/// Convenience helper for checking a dot-separated domain or TLS SNI string against known
+/// DoH/DoT resolver domains.
+pub fn is_known_doh_dot_domain_str(domain: &str) -> Option<&'static str> {
+    let labels: Vec<Vec<u8>> = domain
+        .trim_end_matches('.')
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+    is_known_doh_dot_domain(&labels)
+}
+
+/// Returns the static provider name if `ip` (after IPv4-mapped IPv6 normalization) matches a
+/// known public DoH/DoT resolver endpoint IP.
+pub fn is_known_doh_dot_resolver_ip(ip: IpAddr) -> Option<&'static str> {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => KNOWN_DOH_DOT_IPV4
+            .iter()
+            .find_map(|&(known, provider)| (known == v4).then_some(provider)),
+        IpAddr::V6(v6) => KNOWN_DOH_DOT_IPV6
+            .iter()
+            .find_map(|&(known, provider)| (known == v6).then_some(provider)),
+    }
+}
+
+fn is_allowed_doh_domain(labels: &[Vec<u8>], allowed_domains: &[String]) -> bool {
+    allowed_domains
+        .iter()
+        .any(|allowed| labels_match_domain_suffix(labels, allowed))
+}
+
+fn is_allowed_resolver_ip(ip: IpAddr, allowed_resolvers: &[IpAddr]) -> bool {
+    let norm = normalize_ip(ip);
+    allowed_resolvers
+        .iter()
+        .any(|allowed| normalize_ip(*allowed) == norm)
 }
 
 fn is_canonical_ipv4_octet(label: &[u8]) -> bool {
@@ -117,6 +433,19 @@ pub(crate) fn is_strict_reverse_ptr_name(labels: &[Vec<u8>]) -> bool {
 
 fn is_reverse_ptr_domain(labels: &[Vec<u8>]) -> bool {
     is_strict_reverse_ptr_name(labels)
+}
+
+fn is_canonical_uuid_label(label: &[u8]) -> bool {
+    if label.len() != 36 {
+        return false;
+    }
+    label.iter().enumerate().all(|(i, &b)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    })
 }
 
 fn is_hyphenated_word_label(label: &[u8]) -> bool {
@@ -208,12 +537,29 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
         }
         // Check unbroken segments (split on `-`) so hyphenated multi-word cloud/CDN hostnames
         // do not trigger false positives while long unbroken encoded chunks are always caught.
+        let mut label_high_entropy = false;
         for seg in label.split(|&b| b == b'-') {
             if seg.len() >= policy.entropy_min_label_len {
                 let ent = label_shannon_entropy(seg);
                 if ent >= policy.max_label_entropy_bits {
                     reasons.push(AnomalyReason::HighEntropyLabel {
                         len: seg.len(),
+                        entropy_milli: (ent * 1000.0).round() as u32,
+                    });
+                    label_high_entropy = true;
+                }
+            }
+        }
+        // Close hyphen-padded Base32/Base36 bypass (e.g. `16-16-14` labels): evaluate
+        // hyphen-stripped bytes against a stricter high-entropy ceiling while exempting
+        // canonical `8-4-4-4-12` hex UUID labels.
+        if !label_high_entropy && label.contains(&b'-') && !is_canonical_uuid_label(label) {
+            let stripped: Vec<u8> = label.iter().copied().filter(|&b| b != b'-').collect();
+            if stripped.len() >= policy.hyphenated_stripped_min_label_len {
+                let ent = label_shannon_entropy(&stripped);
+                if ent >= policy.hyphenated_max_entropy_bits {
+                    reasons.push(AnomalyReason::HighEntropyLabel {
+                        len: stripped.len(),
                         entropy_milli: (ent * 1000.0).round() as u32,
                     });
                 }
@@ -231,15 +577,21 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
         }
     }
     // Aggregate multi-label subdomain entropy check (catches split sub-18-byte encoded chunks
-    // while ignoring normal hyphenated multi-word hostnames and PTR records).
+    // as well as multi-label hyphen-padded Base32/Base36 ciphertext while exempting canonical
+    // UUIDs and PTR records).
     if !is_ptr && labels.len() > 2 {
         let sub_labels = &labels[..labels.len() - 2];
         let mut concat = Vec::new();
+        let mut stripped_concat = Vec::new();
         for l in sub_labels {
             if !is_hyphenated_word_label(l) {
                 concat.extend_from_slice(l);
             }
+            if !is_canonical_uuid_label(l) {
+                stripped_concat.extend(l.iter().copied().filter(|&b| b != b'-'));
+            }
         }
+        let mut aggregate_flagged = false;
         if concat.len() >= policy.aggregate_subdomain_min_len {
             let ent = label_shannon_entropy(&concat);
             if ent >= policy.aggregate_subdomain_max_entropy_bits {
@@ -247,8 +599,24 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
                     len: concat.len(),
                     entropy_milli: (ent * 1000.0).round() as u32,
                 });
+                aggregate_flagged = true;
             }
         }
+        if !aggregate_flagged && stripped_concat.len() >= policy.hyphenated_aggregate_min_len {
+            let ent = label_shannon_entropy(&stripped_concat);
+            if ent >= policy.hyphenated_max_entropy_bits {
+                reasons.push(AnomalyReason::AggregateSubdomainEntropy {
+                    len: stripped_concat.len(),
+                    entropy_milli: (ent * 1000.0).round() as u32,
+                });
+            }
+        }
+    }
+    if policy.detect_doh_dot
+        && let Some(provider) = is_known_doh_dot_domain(labels)
+        && !is_allowed_doh_domain(labels, &policy.allowed_doh_domains)
+    {
+        reasons.push(AnomalyReason::DohDotBypassDomain { provider });
     }
     DnsAnomalyVerdict {
         anomalous: !reasons.is_empty(),
@@ -256,23 +624,97 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
     }
 }
 
-/// Classify a full BPF-decoded `PacketQuery`, including unauthorized DNS resolver egress checks
-/// with IPv4-mapped IPv6 normalization.
+/// Classify a full BPF-decoded `PacketQuery`, including unauthorized DNS resolver egress checks,
+/// DoT (`port 853`), and unregistered known public DoH/DoT resolvers (with IPv4-mapped IPv6
+/// normalization).
 pub fn inspect_packet_query(packet: &PacketQuery, policy: &DnsAnomalyPolicy) -> DnsAnomalyVerdict {
     let mut verdict = inspect_dns_query(&packet.dns, policy);
-    let dest = normalize_ip(packet.destination_ip);
-    if !policy.allowed_resolvers.is_empty()
-        && !policy
-            .allowed_resolvers
-            .iter()
-            .any(|allowed| normalize_ip(*allowed) == dest)
-    {
+    let allowlisted = is_allowed_resolver_ip(packet.destination_ip, &policy.allowed_resolvers);
+    if !policy.allowed_resolvers.is_empty() && !allowlisted {
         verdict.reasons.push(AnomalyReason::UnauthorizedResolver {
             destination: packet.destination_ip,
         });
         verdict.anomalous = true;
     }
+    if policy.detect_doh_dot && !allowlisted {
+        if packet.destination_port == DOT_PORT {
+            verdict.reasons.push(AnomalyReason::DotEndpointBypass {
+                destination: packet.destination_ip,
+                port: packet.destination_port,
+                protocol: TransportProtocol::Udp,
+            });
+            verdict.anomalous = true;
+        } else if let Some(provider) = is_known_doh_dot_resolver_ip(packet.destination_ip) {
+            verdict
+                .reasons
+                .push(AnomalyReason::UnregisteredPublicResolver {
+                    destination: packet.destination_ip,
+                    provider,
+                });
+            verdict.anomalous = true;
+        }
+    }
     verdict
+}
+
+/// Classify an L3/L4 `EndpointFlow` (e.g., TCP/UDP port 853 DoT/DoQ, port 443 DoH to known
+/// public resolver IPs or SNI, or plain port 53 to unregistered/unauthorized resolvers).
+pub fn inspect_endpoint_flow(flow: &EndpointFlow, policy: &DnsAnomalyPolicy) -> DnsAnomalyVerdict {
+    let mut reasons = Vec::new();
+    let allowlisted = is_allowed_resolver_ip(flow.destination_ip, &policy.allowed_resolvers);
+
+    if policy.detect_doh_dot {
+        if flow.destination_port == DOT_PORT && !allowlisted {
+            reasons.push(AnomalyReason::DotEndpointBypass {
+                destination: flow.destination_ip,
+                port: flow.destination_port,
+                protocol: flow.protocol,
+            });
+        } else if flow.destination_port == DOH_HTTPS_PORT && !allowlisted {
+            if let Some(provider) = is_known_doh_dot_resolver_ip(flow.destination_ip) {
+                reasons.push(AnomalyReason::DohEndpointBypass {
+                    destination: flow.destination_ip,
+                    port: flow.destination_port,
+                    protocol: flow.protocol,
+                    provider,
+                });
+            }
+        } else if flow.destination_port == 53 && !allowlisted {
+            if !policy.allowed_resolvers.is_empty() {
+                reasons.push(AnomalyReason::UnauthorizedResolver {
+                    destination: flow.destination_ip,
+                });
+            }
+            if let Some(provider) = is_known_doh_dot_resolver_ip(flow.destination_ip) {
+                reasons.push(AnomalyReason::UnregisteredPublicResolver {
+                    destination: flow.destination_ip,
+                    provider,
+                });
+            }
+        }
+        if let Some(sni) = &flow.server_name {
+            let labels: Vec<Vec<u8>> = sni
+                .trim_end_matches('.')
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.as_bytes().to_vec())
+                .collect();
+            if let Some(provider) = is_known_doh_dot_domain(&labels)
+                && !is_allowed_doh_domain(&labels, &policy.allowed_doh_domains)
+            {
+                reasons.push(AnomalyReason::DohDotBypassDomain { provider });
+            }
+        }
+    } else if flow.destination_port == 53 && !policy.allowed_resolvers.is_empty() && !allowlisted {
+        reasons.push(AnomalyReason::UnauthorizedResolver {
+            destination: flow.destination_ip,
+        });
+    }
+
+    DnsAnomalyVerdict {
+        anomalous: !reasons.is_empty(),
+        reasons,
+    }
 }
 
 #[cfg(test)]
@@ -467,5 +909,193 @@ mod tests {
         q.labels.push(Vec::new());
         let v = inspect_dns_query(&q, &DnsAnomalyPolicy::default());
         assert!(v.anomalous);
+    }
+
+    #[test]
+    fn detects_doh_dot_domains_and_endpoints_and_honors_allowlists_and_redaction() {
+        let policy = DnsAnomalyPolicy::default();
+
+        // Known DoH/DoT domains (exact, subdomain, case-insensitive) -> detected
+        for domain in [
+            "dns.google",
+            "DNS.GOOGLE.",
+            "cloudflare-dns.com",
+            "mozilla.cloudflare-dns.com",
+            "dns.quad9.net",
+            "doh.opendns.com",
+            "abc123.dns.nextdns.io",
+            "dns.adguard-dns.com",
+        ] {
+            let v = inspect_dns_query(&make_query(domain), &policy);
+            assert!(
+                v.reasons
+                    .iter()
+                    .any(|r| matches!(r, AnomalyReason::DohDotBypassDomain { .. })),
+                "expected DoH/DoT domain bypass on {domain}: {:?}",
+                v.reasons
+            );
+            // Default redaction never leaks queried subdomain (e.g. abc123)
+            let formatted = v.format_reasons(false);
+            assert!(!formatted.contains("abc123"));
+        }
+
+        // Lookalike non-DoH domains -> 0 FP
+        for benign in [
+            "not-cloudflare-dns.com",
+            "mydns.google.example.com",
+            "www.quad9.net",
+            "api.github.com",
+        ] {
+            let v = inspect_dns_query(&make_query(benign), &policy);
+            assert!(!v.anomalous, "unexpected FP on {benign}: {:?}", v.reasons);
+        }
+
+        // Explicit DoH domain allowlist suppresses FP
+        let allow_dom_policy = DnsAnomalyPolicy {
+            allowed_doh_domains: vec!["cloudflare-dns.com".to_owned()],
+            ..Default::default()
+        };
+        assert!(
+            !inspect_dns_query(&make_query("mozilla.cloudflare-dns.com"), &allow_dom_policy)
+                .anomalous
+        );
+
+        // L3/L4 DoT port 853 & DoH port 443 to known IPv4/IPv6 resolvers -> detected & redacted
+        let dot_v4 = EndpointFlow {
+            source_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            destination_ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            source_port: 54000,
+            destination_port: DOT_PORT,
+            protocol: TransportProtocol::Tcp,
+            server_name: None,
+        };
+        let v_dot = inspect_endpoint_flow(&dot_v4, &policy);
+        assert!(
+            v_dot
+                .reasons
+                .iter()
+                .any(|r| matches!(r, AnomalyReason::DotEndpointBypass { .. }))
+        );
+        assert!(v_dot.format_reasons(false).contains("[redacted]:853/tcp"));
+        assert!(!v_dot.format_reasons(false).contains("1.1.1.1"));
+        assert!(v_dot.format_reasons(true).contains("1.1.1.1:853/tcp"));
+
+        let doh_v6 = EndpointFlow {
+            source_ip: IpAddr::V6("2001:db8::10".parse().unwrap()),
+            destination_ip: IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+            source_port: 54001,
+            destination_port: DOH_HTTPS_PORT,
+            protocol: TransportProtocol::Tcp,
+            server_name: Some("dns.google".to_owned()),
+        };
+        let v_doh = inspect_endpoint_flow(&doh_v6, &policy);
+        assert!(v_doh.reasons.iter().any(|r| matches!(
+            r,
+            AnomalyReason::DohEndpointBypass {
+                provider: "google",
+                ..
+            }
+        )));
+        assert!(
+            v_doh
+                .reasons
+                .iter()
+                .any(|r| matches!(r, AnomalyReason::DohDotBypassDomain { provider: "google" }))
+        );
+        assert!(!v_doh.format_reasons(false).contains("2001:4860"));
+
+        // IPv4-mapped IPv6 resolver (`::ffff:8.8.8.8`) normalized and detected
+        let mapped_doh = EndpointFlow {
+            source_ip: IpAddr::V6("2001:db8::10".parse().unwrap()),
+            destination_ip: IpAddr::V6(Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped()),
+            source_port: 54002,
+            destination_port: DOH_HTTPS_PORT,
+            protocol: TransportProtocol::Udp,
+            server_name: None,
+        };
+        assert!(inspect_endpoint_flow(&mapped_doh, &policy).anomalous);
+
+        // Allowlisted resolver IP passes DoT/DoH/plain-DNS checks with 0 FP
+        let allow_ip_policy = DnsAnomalyPolicy {
+            allowed_resolvers: vec![
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                IpAddr::V6("2620:fe::fe".parse().unwrap()),
+            ],
+            ..Default::default()
+        };
+        assert!(!inspect_endpoint_flow(&dot_v4, &allow_ip_policy).anomalous);
+
+        // Benign HTTPS flow to non-resolver IP -> 0 FP
+        let benign_https = EndpointFlow {
+            source_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            destination_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 44)),
+            source_port: 54123,
+            destination_port: DOH_HTTPS_PORT,
+            protocol: TransportProtocol::Tcp,
+            server_name: Some("api.github.com".to_owned()),
+        };
+        assert!(!inspect_endpoint_flow(&benign_https, &policy).anomalous);
+    }
+
+    #[test]
+    fn catches_hyphen_padded_ciphertext_while_keeping_zero_fp_on_elb_github_and_uuid() {
+        let policy = DnsAnomalyPolicy::default();
+
+        // Single hyphen-padded 16-16-14 Base36 ciphertext label (len 48, stripped 46)
+        let padded_b36 =
+            make_query("a2b3c4d5e6f7g8h9-j2k3m4n5p6q7r8s9-t2u3v4w5x6y7z8.exfil.example.test");
+        let v_b36 = inspect_dns_query(&padded_b36, &policy);
+        assert!(
+            v_b36
+                .reasons
+                .iter()
+                .any(|r| matches!(r, AnomalyReason::HighEntropyLabel { .. })),
+            "hyphen-padded 16-16-14 Base36 ciphertext must trigger HighEntropyLabel: {:?}",
+            v_b36.reasons
+        );
+
+        // Single hyphen-padded 16-16-14 Base32 (a-z2-7) ciphertext label (len 48, stripped 46)
+        let padded_b32 =
+            make_query("k7m2p4q9r3s5t6u7-v2w3x4y5z6a7b2c3-d4e5f6g7h2j3k4.exfil.example.test");
+        let v_b32 = inspect_dns_query(&padded_b32, &policy);
+        assert!(
+            v_b32
+                .reasons
+                .iter()
+                .any(|r| matches!(r, AnomalyReason::HighEntropyLabel { .. })),
+            "hyphen-padded 16-16-14 Base32 ciphertext must trigger HighEntropyLabel: {:?}",
+            v_b32.reasons
+        );
+
+        // Multi-label hyphen-padded ciphertext where each label is < 32 stripped chars
+        // (14-14 = 28 stripped each, aggregate = 56 >= 48)
+        let padded_multi = make_query(
+            "a2b3c4d5e6f7g8-h9j2k3m4n5p6q7.r8s9t2u3v4w5x6-y7z8019ab3cd5e.exfil.example.test",
+        );
+        let v_multi = inspect_dns_query(&padded_multi, &policy);
+        assert!(
+            v_multi
+                .reasons
+                .iter()
+                .any(|r| matches!(r, AnomalyReason::AggregateSubdomainEntropy { .. })),
+            "multi-label hyphen-padded ciphertext must trigger AggregateSubdomainEntropy: {:?}",
+            v_multi.reasons
+        );
+
+        // Benign AWS ELB, GitHub release asset, and canonical 8-4-4-4-12 hex UUID hostnames -> 0 FP
+        for benign in [
+            "my-app-loadbalancer-1234567890.ap-northeast-1.elb.amazonaws.com",
+            "prod-app-service-loadbalancer-1234567890.us-west-2.elb.amazonaws.com",
+            "github-production-release-asset-2e65be.s3.amazonaws.com",
+            "550e8400-e29b-41d4-a716-446655440000.svc.example.com",
+            "550e8400-e29b-41d4-a716-446655440000.9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d.svc.example.com",
+        ] {
+            let v = inspect_dns_query(&make_query(benign), &policy);
+            assert!(
+                !v.anomalous,
+                "unexpected FP on benign hyphenated/UUID host {benign}: {:?}",
+                v.reasons
+            );
+        }
     }
 }
