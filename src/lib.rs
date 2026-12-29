@@ -6,6 +6,7 @@ pub mod bpf;
 pub mod decode;
 pub mod dns;
 pub mod error;
+pub mod feed;
 pub mod filter;
 pub mod fixture;
 #[cfg(target_os = "macos")]

@@ -6,9 +6,10 @@
 
 Veil 多層防御スタックの **L2（データリンク／ローカル DNS 観測層）** としてアーカイブから復帰し、以下の Pure Rust 異常検知機能（ゼロ Python）を備えます。
 
-- `--detect-anomalies`: `replay` / `capture` 双方で、高エントロピラベル／長ラベル・長 FQDN・多ラベル（正規 IPv4/IPv6 PTR のみ除外）・16 進/Base32/8 進疑いによる DNS トンネリング兆候を読み取り専用で検知
-- `--allowed-resolver <IP>`: 許可リゾルバ以外の未許可 DNS 宛先への問い合わせを検知（IPv4-mapped IPv6 正規化対応、`--format dns` では Fail-Closed 拒否）
-- `--stateful`（`--window-secs <SECS>`, `--max-domains <N>`）: 有界メモリ O(1) LRU スライディング時間窓により、低アルファベット・短ラベル分割トンネルや超低速周期ビーコンを検知（`replay` / `capture` 双方対応）
+- `--detect-anomalies`: `replay` / `capture` 双方で、高エントロピラベル／長ラベル（ハイフン分割回避対策含む）・長 FQDN・多ラベル（正規 IPv4/IPv6 PTR のみ除外）・16 進/Base32/8 進疑いによる DNS トンネリング兆候および既定の DoH/DoT バイパス（ポート 853/443・既知リゾルバ IP/ドメイン・TLS ClientHello SNI）を読み取り専用で検知
+- `--allowed-resolver <IP>` / `--allowed-doh-domain <DOMAIN>` / `--no-doh-dot`: 許可リゾルバ以外の未許可 DNS 宛先を検知（IPv4-mapped IPv6 正規化対応、`--format dns` では Fail-Closed 拒否）。`--allowed-doh-domain` で許可する DoH/DoT ドメインを個別除外でき、`--no-doh-dot` で DoH/DoT 検知を無効化可能
+- `--stateful`（`--window-secs <SECS>`, `--max-domains <N>`, `--max-sources <N>`, `--max-response-bytes <BYTES>`, `--nxdomain-threshold <COUNT>`）: 有界メモリ O(1) LRU スライディング時間窓により、低アルファベット・短ラベル分割トンネルや超低速周期ビーコンに加え、クライアント IP 単位（`--max-sources` 上限）の NXDOMAIN ストーム（`--nxdomain-threshold`）および過大 DNS 応答（`--max-response-bytes`）を検知
+- `--format feed`: `replay` で UTF-8 構造化観測フィード（`query` / `flow` / `response` イベント）を再生し、DoH/DoT フローや DNS 応答異常をオフライン評価
 - `--alert-format text|ndjson` / `--alert-uds <SOCKET_PATH>`: 既定でドメイン/IP を秘匿（ハッシュ化）した構造化 NDJSON アラート出力と、所有者検証済みローカル Unix Domain Socket（`veil-proxy --l2-alert-uds` 等）への非ブロッキング転送
 - `--version` / `-V`: バージョンと Git コミット SHA の表示
 
