@@ -23,6 +23,50 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const DOT_PORT: u16 = 853;
 pub const DOH_HTTPS_PORT: u16 = 443;
+pub const MDNS_PORT: u16 = 5353;
+
+/// Closed static allowlist of RFC 6763 / 8552 / 8555 underscore-prefixed DNS protocol, service,
+/// and validation attribute labels. Carrying zero attacker-controlled payload bits, these fixed
+/// labels do not inflate subdomain depth or aggregate entropy on legitimate SRV / DNS-SD / ACME
+/// lookups while arbitrary `_payload` labels remain subject to all length/depth/entropy checks.
+const KNOWN_RFC_UNDERSCORE_LABELS: &[&[u8]] = &[
+    b"_tcp",
+    b"_udp",
+    b"_tls",
+    b"_sctp",
+    b"_quic",
+    b"_http",
+    b"_https",
+    b"_dns",
+    b"_acme-challenge",
+    b"_dmarc",
+    b"_domainkey",
+    b"_mta-sts",
+    b"_smtp",
+    b"_imap",
+    b"_caldav",
+    b"_carddav",
+    b"_airdrop",
+    b"_adisk",
+    b"_hap",
+    b"_raop",
+    b"_ipp",
+    b"_ipps",
+    b"_smb",
+    b"_ssh",
+    b"_sftp-ssh",
+    b"_companion-link",
+    b"_sleep-proxy",
+    b"_homekit",
+    b"_matter",
+    b"_matterc",
+    b"_meshcop",
+    b"_googlecast",
+    b"_spotify-connect",
+    b"_printer",
+    b"_scanner",
+    b"_sub",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportProtocol {
@@ -448,6 +492,40 @@ fn is_canonical_uuid_label(label: &[u8]) -> bool {
     })
 }
 
+fn is_known_rfc_underscore_label(label: &[u8]) -> bool {
+    KNOWN_RFC_UNDERSCORE_LABELS
+        .iter()
+        .any(|known| label.eq_ignore_ascii_case(known))
+}
+
+fn is_k8s_svc_cluster_local(labels: &[Vec<u8>]) -> bool {
+    let n = labels.len();
+    n >= 4
+        && labels[n - 3].eq_ignore_ascii_case(b"svc")
+        && labels[n - 2].eq_ignore_ascii_case(b"cluster")
+        && labels[n - 1].eq_ignore_ascii_case(b"local")
+}
+
+fn is_rfc6762_mdns_packet(packet: &PacketQuery) -> bool {
+    if packet.destination_port != MDNS_PORT {
+        return false;
+    }
+    let is_mdns_multicast = match normalize_ip(packet.destination_ip) {
+        IpAddr::V4(v4) => v4 == Ipv4Addr::new(224, 0, 0, 251),
+        IpAddr::V6(v6) => v6 == Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb),
+    };
+    if !is_mdns_multicast {
+        return false;
+    }
+    let mut labels = packet.dns.labels.as_slice();
+    while labels.last().is_some_and(Vec::is_empty) {
+        labels = &labels[..labels.len() - 1];
+    }
+    labels
+        .last()
+        .is_some_and(|last| last.eq_ignore_ascii_case(b"local"))
+}
+
 fn is_hyphenated_word_label(label: &[u8]) -> bool {
     if !label.contains(&b'-') {
         return false;
@@ -516,7 +594,13 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
             max: policy.max_total_len,
         });
     }
-    if !is_ptr && labels.len() > policy.max_label_count {
+    let leading_rfc_attrs = labels
+        .iter()
+        .take(2)
+        .take_while(|l| is_known_rfc_underscore_label(l))
+        .count();
+    let effective_label_count = labels.len().saturating_sub(leading_rfc_attrs);
+    if !is_ptr && effective_label_count > policy.max_label_count {
         reasons.push(AnomalyReason::ExcessiveLabelDepth {
             count: labels.len(),
             max: policy.max_label_count,
@@ -578,12 +662,20 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
     }
     // Aggregate multi-label subdomain entropy check (catches split sub-18-byte encoded chunks
     // as well as multi-label hyphen-padded Base32/Base36 ciphertext while exempting canonical
-    // UUIDs and PTR records).
-    if !is_ptr && labels.len() > 2 {
-        let sub_labels = &labels[..labels.len() - 2];
+    // UUIDs, fixed RFC underscore service/validation attributes, and PTR records).
+    let apex_suffix_len = if is_k8s_svc_cluster_local(labels) {
+        3
+    } else {
+        2
+    };
+    if !is_ptr && labels.len() > apex_suffix_len {
+        let sub_labels = &labels[..labels.len() - apex_suffix_len];
         let mut concat = Vec::new();
         let mut stripped_concat = Vec::new();
         for l in sub_labels {
+            if is_known_rfc_underscore_label(l) {
+                continue;
+            }
             if !is_hyphenated_word_label(l) {
                 concat.extend_from_slice(l);
             }
@@ -630,7 +722,8 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
 pub fn inspect_packet_query(packet: &PacketQuery, policy: &DnsAnomalyPolicy) -> DnsAnomalyVerdict {
     let mut verdict = inspect_dns_query(&packet.dns, policy);
     let allowlisted = is_allowed_resolver_ip(packet.destination_ip, &policy.allowed_resolvers);
-    if !policy.allowed_resolvers.is_empty() && !allowlisted {
+    let is_mdns = is_rfc6762_mdns_packet(packet);
+    if !policy.allowed_resolvers.is_empty() && !allowlisted && !is_mdns {
         verdict.reasons.push(AnomalyReason::UnauthorizedResolver {
             destination: packet.destination_ip,
         });

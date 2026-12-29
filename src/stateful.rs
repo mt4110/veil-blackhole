@@ -206,7 +206,31 @@ fn is_two_label_public_suffix(second_last: &[u8], last: &[u8]) -> bool {
             | (b"com" | b"net" | b"org", b"sg")
             | (b"co" | b"org" | b"ac", b"nz")
             | (b"co" | b"org" | b"ac", b"in")
+            | (b"_tcp" | b"_udp", b"local")
     )
+}
+
+fn effective_apex_label_count(labels: &[Vec<u8>]) -> usize {
+    let n = labels.len();
+    if n >= 4
+        && labels[n - 3].eq_ignore_ascii_case(b"svc")
+        && labels[n - 2].eq_ignore_ascii_case(b"cluster")
+        && labels[n - 1].eq_ignore_ascii_case(b"local")
+    {
+        return 4;
+    }
+    if n >= 4
+        && (labels[n - 3].eq_ignore_ascii_case(b"elb") || labels[n - 3].eq_ignore_ascii_case(b"s3"))
+        && labels[n - 2].eq_ignore_ascii_case(b"amazonaws")
+        && labels[n - 1].eq_ignore_ascii_case(b"com")
+    {
+        return 3;
+    }
+    if is_two_label_public_suffix(&labels[n - 2], &labels[n - 1]) {
+        3
+    } else {
+        2
+    }
 }
 
 /// Extract `(apex_key, subdomain_hash, subdomain_byte_len)` for a decoded query.
@@ -224,13 +248,9 @@ fn extract_apex_and_subdomain(query: &DnsQuery) -> Option<(String, u64, u64)> {
         return None;
     }
     // Determine effective apex label count BEFORE subdomain presence check so bare
-    // two-label public-suffix domains (`company.co.jp`) never collapse into `co.jp` (R1-17).
-    let apex_label_count =
-        if is_two_label_public_suffix(&labels[labels.len() - 2], &labels[labels.len() - 1]) {
-            3
-        } else {
-            2
-        };
+    // two-label public-suffix domains (`company.co.jp`, `_airdrop._tcp.local`) never collapse
+    // into `co.jp` or `_tcp.local` (R1-17).
+    let apex_label_count = effective_apex_label_count(labels);
     if labels.len() <= apex_label_count {
         return None;
     }
