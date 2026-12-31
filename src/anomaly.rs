@@ -23,6 +23,50 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const DOT_PORT: u16 = 853;
 pub const DOH_HTTPS_PORT: u16 = 443;
+pub const MDNS_PORT: u16 = 5353;
+
+/// Closed static allowlist of RFC 6763 / 8552 / 8555 underscore-prefixed DNS protocol, service,
+/// and validation attribute labels. Carrying zero attacker-controlled payload bits, these fixed
+/// labels do not inflate subdomain depth or aggregate entropy on legitimate SRV / DNS-SD / ACME
+/// lookups while arbitrary `_payload` labels remain subject to all length/depth/entropy checks.
+const KNOWN_RFC_UNDERSCORE_LABELS: &[&[u8]] = &[
+    b"_tcp",
+    b"_udp",
+    b"_tls",
+    b"_sctp",
+    b"_quic",
+    b"_http",
+    b"_https",
+    b"_dns",
+    b"_acme-challenge",
+    b"_dmarc",
+    b"_domainkey",
+    b"_mta-sts",
+    b"_smtp",
+    b"_imap",
+    b"_caldav",
+    b"_carddav",
+    b"_airdrop",
+    b"_adisk",
+    b"_hap",
+    b"_raop",
+    b"_ipp",
+    b"_ipps",
+    b"_smb",
+    b"_ssh",
+    b"_sftp-ssh",
+    b"_companion-link",
+    b"_sleep-proxy",
+    b"_homekit",
+    b"_matter",
+    b"_matterc",
+    b"_meshcop",
+    b"_googlecast",
+    b"_spotify-connect",
+    b"_printer",
+    b"_scanner",
+    b"_sub",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportProtocol {
@@ -435,17 +479,52 @@ fn is_reverse_ptr_domain(labels: &[Vec<u8>]) -> bool {
     is_strict_reverse_ptr_name(labels)
 }
 
+const HYPHENATED_HEX_MAX_ENTROPY_BITS: f64 = 3.4;
+
 fn is_canonical_uuid_label(label: &[u8]) -> bool {
     if label.len() != 36 {
         return false;
     }
-    label.iter().enumerate().all(|(i, &b)| {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            b == b'-'
-        } else {
-            b.is_ascii_hexdigit()
-        }
+    label.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        14 => matches!(b, b'1'..=b'8'),
+        19 => matches!(b, b'8' | b'9' | b'a' | b'b' | b'A' | b'B'),
+        _ => b.is_ascii_hexdigit(),
     })
+}
+
+pub(crate) fn is_known_rfc_underscore_label(label: &[u8]) -> bool {
+    KNOWN_RFC_UNDERSCORE_LABELS
+        .iter()
+        .any(|known| label.eq_ignore_ascii_case(known))
+}
+
+fn is_k8s_svc_cluster_local(labels: &[Vec<u8>]) -> bool {
+    let n = labels.len();
+    n >= 4
+        && labels[n - 3].eq_ignore_ascii_case(b"svc")
+        && labels[n - 2].eq_ignore_ascii_case(b"cluster")
+        && labels[n - 1].eq_ignore_ascii_case(b"local")
+}
+
+fn is_rfc6762_mdns_packet(packet: &PacketQuery) -> bool {
+    if packet.destination_port != MDNS_PORT {
+        return false;
+    }
+    let is_mdns_multicast = match normalize_ip(packet.destination_ip) {
+        IpAddr::V4(v4) => v4 == Ipv4Addr::new(224, 0, 0, 251),
+        IpAddr::V6(v6) => v6 == Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb),
+    };
+    if !is_mdns_multicast {
+        return false;
+    }
+    let mut labels = packet.dns.labels.as_slice();
+    while labels.last().is_some_and(Vec::is_empty) {
+        labels = &labels[..labels.len() - 1];
+    }
+    labels
+        .last()
+        .is_some_and(|last| last.eq_ignore_ascii_case(b"local"))
 }
 
 fn is_hyphenated_word_label(label: &[u8]) -> bool {
@@ -516,12 +595,23 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
             max: policy.max_total_len,
         });
     }
-    if !is_ptr && labels.len() > policy.max_label_count {
+    let leading_rfc_attrs = labels
+        .iter()
+        .take(2)
+        .take_while(|l| is_known_rfc_underscore_label(l))
+        .count();
+    let effective_label_count = labels.len().saturating_sub(leading_rfc_attrs);
+    if !is_ptr && effective_label_count > policy.max_label_count {
         reasons.push(AnomalyReason::ExcessiveLabelDepth {
             count: labels.len(),
             max: policy.max_label_count,
         });
     }
+    // Exempt at most ONE canonical RFC 4122 UUID label per query; 2+ stacked UUID-like labels
+    // receive full entropy accounting (`R2A-05`).
+    let canonical_uuid_count = labels.iter().filter(|l| is_canonical_uuid_label(l)).count();
+    let exempt_single_uuid = canonical_uuid_count == 1;
+
     for label in labels {
         let hyphenated_words = is_hyphenated_word_label(label);
         let max_len = if hyphenated_words {
@@ -550,14 +640,17 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
                 }
             }
         }
-        // Close hyphen-padded Base32/Base36 bypass (e.g. `16-16-14` labels): evaluate
-        // hyphen-stripped bytes against a stricter high-entropy ceiling while exempting
-        // canonical `8-4-4-4-12` hex UUID labels.
-        if !label_high_entropy && label.contains(&b'-') && !is_canonical_uuid_label(label) {
+        // Close hyphen-padded Base32/Base36 AND pure-hex (`log2(16) = 4.0 < 4.4`) bypasses:
+        // evaluate hyphen-stripped bytes while exempting at most one canonical RFC 4122 UUID.
+        let is_exempt_uuid = exempt_single_uuid && is_canonical_uuid_label(label);
+        if !label_high_entropy && label.contains(&b'-') && !is_exempt_uuid {
             let stripped: Vec<u8> = label.iter().copied().filter(|&b| b != b'-').collect();
             if stripped.len() >= policy.hyphenated_stripped_min_label_len {
                 let ent = label_shannon_entropy(&stripped);
-                if ent >= policy.hyphenated_max_entropy_bits {
+                let is_pure_hex = stripped.iter().all(u8::is_ascii_hexdigit);
+                if ent >= policy.hyphenated_max_entropy_bits
+                    || (is_pure_hex && ent >= HYPHENATED_HEX_MAX_ENTROPY_BITS)
+                {
                     reasons.push(AnomalyReason::HighEntropyLabel {
                         len: stripped.len(),
                         entropy_milli: (ent * 1000.0).round() as u32,
@@ -577,17 +670,23 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
         }
     }
     // Aggregate multi-label subdomain entropy check (catches split sub-18-byte encoded chunks
-    // as well as multi-label hyphen-padded Base32/Base36 ciphertext while exempting canonical
-    // UUIDs and PTR records).
-    if !is_ptr && labels.len() > 2 {
-        let sub_labels = &labels[..labels.len() - 2];
+    // as well as multi-label hyphen-padded Base32/Base36/hex ciphertext while exempting at most
+    // one canonical RFC 4122 UUID, fixed RFC underscore service/validation attributes, and PTR).
+    let apex_suffix_len = if is_k8s_svc_cluster_local(labels) {
+        3
+    } else {
+        2
+    };
+    if !is_ptr && labels.len() > apex_suffix_len {
+        let sub_labels = &labels[..labels.len() - apex_suffix_len];
+        let trimmed_sub_labels = &sub_labels[leading_rfc_attrs.min(sub_labels.len())..];
         let mut concat = Vec::new();
         let mut stripped_concat = Vec::new();
-        for l in sub_labels {
+        for l in trimmed_sub_labels {
             if !is_hyphenated_word_label(l) {
                 concat.extend_from_slice(l);
             }
-            if !is_canonical_uuid_label(l) {
+            if !(exempt_single_uuid && is_canonical_uuid_label(l)) {
                 stripped_concat.extend(l.iter().copied().filter(|&b| b != b'-'));
             }
         }
@@ -604,7 +703,10 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
         }
         if !aggregate_flagged && stripped_concat.len() >= policy.hyphenated_aggregate_min_len {
             let ent = label_shannon_entropy(&stripped_concat);
-            if ent >= policy.hyphenated_max_entropy_bits {
+            let is_pure_hex = stripped_concat.iter().all(u8::is_ascii_hexdigit);
+            if ent >= policy.hyphenated_max_entropy_bits
+                || (is_pure_hex && ent >= HYPHENATED_HEX_MAX_ENTROPY_BITS)
+            {
                 reasons.push(AnomalyReason::AggregateSubdomainEntropy {
                     len: stripped_concat.len(),
                     entropy_milli: (ent * 1000.0).round() as u32,
@@ -630,7 +732,8 @@ pub fn inspect_dns_query(query: &DnsQuery, policy: &DnsAnomalyPolicy) -> DnsAnom
 pub fn inspect_packet_query(packet: &PacketQuery, policy: &DnsAnomalyPolicy) -> DnsAnomalyVerdict {
     let mut verdict = inspect_dns_query(&packet.dns, policy);
     let allowlisted = is_allowed_resolver_ip(packet.destination_ip, &policy.allowed_resolvers);
-    if !policy.allowed_resolvers.is_empty() && !allowlisted {
+    let is_mdns = is_rfc6762_mdns_packet(packet);
+    if !policy.allowed_resolvers.is_empty() && !allowlisted && !is_mdns {
         verdict.reasons.push(AnomalyReason::UnauthorizedResolver {
             destination: packet.destination_ip,
         });
@@ -1097,5 +1200,66 @@ mod tests {
                 v.reasons
             );
         }
+    }
+
+    #[test]
+    fn r2a_05_catches_hyphen_padded_hex_and_stacked_or_fake_uuid_ciphertext() {
+        let policy = DnsAnomalyPolicy::default();
+
+        // 1. Hyphen-padded 15-hex-segment ciphertext (len 47 <= 48, stripped 45 >= 32, ent ~4.0)
+        let padded_hex_15 =
+            make_query("0123456789abcde-f0123456789abcd-ef0123456789abc.exfil.example.test");
+        let v_hex15 = inspect_dns_query(&padded_hex_15, &policy);
+        assert!(
+            v_hex15
+                .reasons
+                .iter()
+                .any(|r| matches!(r, AnomalyReason::HighEntropyLabel { .. })),
+            "hyphen-padded 15-hex-segment ciphertext must trigger HighEntropyLabel: {:?}",
+            v_hex15.reasons
+        );
+
+        // 2. Multi-label hyphen-padded hex ciphertext (each stripped < 32, aggregate >= 48)
+        let padded_hex_multi =
+            make_query("0123456789ab-cdef01234567.89abcdef0123-456789abcdef.exfil.co");
+        let v_hex_multi = inspect_dns_query(&padded_hex_multi, &policy);
+        assert!(
+            v_hex_multi
+                .reasons
+                .iter()
+                .any(|r| matches!(r, AnomalyReason::AggregateSubdomainEntropy { .. })),
+            "multi-label hyphen-padded hex ciphertext must trigger AggregateSubdomainEntropy: {:?}",
+            v_hex_multi.reasons
+        );
+
+        // 3. Single fake-UUID with invalid RFC 4122 version (`f`) / variant (`0`) -> NOT exempted
+        let fake_uuid_single =
+            make_query("01234567-89ab-fdef-0123-456789abcdef.exfil.example.test");
+        let v_fake_single = inspect_dns_query(&fake_uuid_single, &policy);
+        assert!(
+            v_fake_single.anomalous,
+            "single fake-UUID with invalid RFC 4122 version/variant must be caught"
+        );
+
+        // 4. 3 stacked fake-UUID ciphertext labels -> 100% caught
+        let stacked_fake_uuids = make_query(
+            "01234567-89ab-cdef-0123-456789abcdef.fedcba98-7654-0210-3edc-ba9876543210.13579bdf-0246-9ace-5357-9bdf02468ace.ex.co",
+        );
+        let v_stacked_fake = inspect_dns_query(&stacked_fake_uuids, &policy);
+        assert!(
+            v_stacked_fake.anomalous,
+            "3 stacked fake-UUID ciphertext labels must be caught"
+        );
+
+        // 5. 3 stacked RFC 4122 v4-formatted high-entropy ciphertext labels -> max 1 exemption
+        //    means NONE of the 3 stacked UUIDs are exempted -> 100% caught
+        let stacked_v4_cipher = make_query(
+            "01234567-89ab-4def-8123-456789abcdef.fedcba98-7654-4210-9edc-ba9876543210.13579bdf-0246-4ace-a357-9bdf02468ace.ex.co",
+        );
+        let v_stacked_v4 = inspect_dns_query(&stacked_v4_cipher, &policy);
+        assert!(
+            v_stacked_v4.anomalous,
+            "3 stacked RFC 4122 UUID ciphertext labels must be caught"
+        );
     }
 }

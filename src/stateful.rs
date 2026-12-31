@@ -209,12 +209,64 @@ fn is_two_label_public_suffix(second_last: &[u8], last: &[u8]) -> bool {
     )
 }
 
+fn effective_apex_label_count(labels: &[Vec<u8>]) -> usize {
+    let n = labels.len();
+    // Aggregate all Kubernetes service queries (`<svc>.svc.cluster.local`,
+    // `<svc>.<ns>.svc.cluster.local`, SRV records) at the 3-label `svc.cluster.local` apex so
+    // 4-label `<payload>.svc.cluster.local` is never skipped and `<payload>.<rand>.svc.cluster.local`
+    // can never evade budgets by sharding across arbitrary 4-label namespace apexes (R1-04).
+    if n >= 3
+        && labels[n - 3].eq_ignore_ascii_case(b"svc")
+        && labels[n - 2].eq_ignore_ascii_case(b"cluster")
+        && labels[n - 1].eq_ignore_ascii_case(b"local")
+    {
+        return 3;
+    }
+    if n >= 4
+        && (labels[n - 3].eq_ignore_ascii_case(b"elb") || labels[n - 3].eq_ignore_ascii_case(b"s3"))
+        && labels[n - 2].eq_ignore_ascii_case(b"amazonaws")
+        && labels[n - 1].eq_ignore_ascii_case(b"com")
+    {
+        return 3;
+    }
+    // For mDNS/DNS-SD `*._tcp.local` and `*._udp.local`, only elevate apex count to 3 when the
+    // 3rd-from-last service label is a known RFC underscore attribute (`_airdrop._tcp.local`,
+    // `_adisk._tcp.local`, `_hap._tcp.local`, etc.); arbitrary `<payload>._tcp.local` stays at
+    // 2-label apex (`_tcp.local` / `_udp.local`) so covert mDNS payloads are always tracked (R1-04).
+    if n >= 3
+        && (labels[n - 2].eq_ignore_ascii_case(b"_tcp")
+            || labels[n - 2].eq_ignore_ascii_case(b"_udp"))
+        && labels[n - 1].eq_ignore_ascii_case(b"local")
+    {
+        return if crate::anomaly::is_known_rfc_underscore_label(&labels[n - 3]) {
+            3
+        } else {
+            2
+        };
+    }
+    if is_two_label_public_suffix(&labels[n - 2], &labels[n - 1]) {
+        3
+    } else {
+        2
+    }
+}
+
 /// Extract `(apex_key, subdomain_hash, subdomain_byte_len)` for a decoded query.
 /// Returns `None` for genuine PTR (`query_type == 12`) reverse lookups or bare apex domains.
 fn extract_apex_and_subdomain(query: &DnsQuery) -> Option<(String, u64, u64)> {
     let mut labels = query.labels.as_slice();
     while labels.last().is_some_and(Vec::is_empty) {
         labels = &labels[..labels.len() - 1];
+    }
+    // Explicitly track 2-label `*.local` mDNS queries under the `local` apex so `<payload>.local`
+    // covert channels are subject to unique-subdomain / byte-budget / beacon detection while
+    // repeated benign hostnames (`macbook.local`) remain 0 FP (`R2A-05`).
+    if labels.len() == 2 && labels[1].eq_ignore_ascii_case(b"local") {
+        return Some((
+            "local".to_owned(),
+            hash_labels_lowercase(&labels[..1]),
+            labels[0].len() as u64,
+        ));
     }
     if labels.len() < 3 {
         return None;
@@ -224,13 +276,9 @@ fn extract_apex_and_subdomain(query: &DnsQuery) -> Option<(String, u64, u64)> {
         return None;
     }
     // Determine effective apex label count BEFORE subdomain presence check so bare
-    // two-label public-suffix domains (`company.co.jp`) never collapse into `co.jp` (R1-17).
-    let apex_label_count =
-        if is_two_label_public_suffix(&labels[labels.len() - 2], &labels[labels.len() - 1]) {
-            3
-        } else {
-            2
-        };
+    // two-label public-suffix domains (`company.co.jp`, `_airdrop._tcp.local`) never collapse
+    // into `co.jp` or `_tcp.local` (R1-17).
+    let apex_label_count = effective_apex_label_count(labels);
     if labels.len() <= apex_label_count {
         return None;
     }
@@ -1325,5 +1373,89 @@ mod tests {
         assert_eq!(tracker.tracked_sources(), 64);
         assert_eq!(tracker.slot_capacity_used(), 64);
         assert_eq!(tracker.eviction_count(), 10_000 - 64);
+    }
+
+    #[test]
+    fn r1_04_catches_4label_and_sharded_k8s_svc_cluster_local_and_arbitrary_mdns_tcp_local() {
+        let mut k8s_4label = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+        let mut caught_4label = false;
+        for i in 0..25u64 {
+            let q = make_query(&format!("payload{i:04}chunk{i:04}.svc.cluster.local"));
+            let obs = k8s_4label.observe(&q, 1_000_000 + i * 100);
+            if obs.anomalous {
+                caught_4label = true;
+            }
+        }
+        assert!(
+            caught_4label,
+            "4-label <payload>.svc.cluster.local tunnel must be caught at svc.cluster.local apex"
+        );
+
+        let mut k8s_sharded = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+        let mut caught_sharded = false;
+        for i in 0..25u64 {
+            let q = make_query(&format!("chunk{i:04}.ns{i:04}.svc.cluster.local"));
+            let obs = k8s_sharded.observe(&q, 2_000_000 + i * 100);
+            if obs.anomalous {
+                caught_sharded = true;
+            }
+        }
+        assert!(
+            caught_sharded,
+            "namespace-sharded <payload>.<rand>.svc.cluster.local tunnel must aggregate at svc.cluster.local"
+        );
+        assert_eq!(k8s_sharded.tracked_domains(), 1);
+
+        let mut mdns_tracker = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+        let mut caught_mdns_tcp = false;
+        for i in 0..25u64 {
+            let q = make_query(&format!("exfil{i:04}chunk{i:04}._tcp.local"));
+            let obs = mdns_tracker.observe(&q, 3_000_000 + i * 100);
+            if obs.anomalous {
+                caught_mdns_tcp = true;
+            }
+        }
+        assert!(
+            caught_mdns_tcp,
+            "arbitrary <payload>._tcp.local tunnel must never be invisible to stateful tracking"
+        );
+    }
+
+    #[test]
+    fn r2a_05_catches_two_label_local_mdns_tunnel_with_zero_fp_on_benign_local_hosts() {
+        // Repeated benign 2-label `.local` hostnames -> 0 FP
+        let mut benign_tracker = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+        let mut ts = 4_000_000u64;
+        for i in 0..40u64 {
+            let host = match i % 3 {
+                0 => "macbook.local",
+                1 => "homepod-livingroom.local",
+                _ => "nas.local",
+            };
+            ts += 1_500 + (i % 5) * 310;
+            let obs = benign_tracker.observe(&make_query(host), ts);
+            assert!(
+                !obs.anomalous,
+                "unexpected FP on benign 2-label .local host {host}: {:?}",
+                obs.reasons
+            );
+        }
+
+        // 2-label `<17B-base32>.local` covert mDNS tunnel -> 100% caught
+        let mut tunnel_tracker = StatefulDnsTracker::new(StatefulDnsPolicy::default()).unwrap();
+        let mut caught_local_tunnel = false;
+        for i in 0..26u64 {
+            let label = format!("mzxw6ytboi2dq{:04}", i);
+            assert_eq!(label.len(), 17);
+            let q = make_query(&format!("{label}.local"));
+            let obs = tunnel_tracker.observe(&q, 5_000_000 + i * 100);
+            if obs.anomalous {
+                caught_local_tunnel = true;
+            }
+        }
+        assert!(
+            caught_local_tunnel,
+            "2-label <17B-base32>.local mDNS tunnel must be caught under the local apex"
+        );
     }
 }

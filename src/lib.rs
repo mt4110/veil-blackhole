@@ -9,6 +9,8 @@ pub mod error;
 pub mod feed;
 pub mod filter;
 pub mod fixture;
+#[cfg(kani)]
+mod kani_proofs;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod platform;

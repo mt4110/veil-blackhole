@@ -109,6 +109,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo run --locked --bin check-native-filter
 ```
 
+- 形式検証・境界テスト（Lv 61）: `src/kani_proofs.rs` の IPv6 拡張ヘッダー／DNS・BPF デコード向け Kani 証明および `tests/lv61_decode_property_fuzz.rs` で境界安全性とゼロパニックを検証しています。
+- 家庭・開発環境 FP=0 校正（Lv 64）: `tests/lv64_home_dev_workload_fp_zero.rs` で GitHub / Cargo / npm / Docker / Kubernetes / Apple・mDNS / スリープ復帰バーストに対する誤検知ゼロと、DNS・mDNS・DoH/DoT トンネリングおよびハイフン分割回避の検知を回帰検証しています。
+
 [fixtureの出所と期待値](tests/fixtures/README.md)、[オフライン検証記録](docs/VALIDATION.md)、[Live実装の検証記録](docs/LIVE_VALIDATION.md)を参照してください。macOSのビルドにはXcode Command Line Tools等のSDK/C compilerが必要です。独立filter試験はmacOS付属libpcapのオフライン評価器を使い、アプリ自体はlibpcapへリンクしません。オフライン試験の成功は、BPF・権限降格・実通信の動作確認とは別です。
 
 ## CIと最終確認
